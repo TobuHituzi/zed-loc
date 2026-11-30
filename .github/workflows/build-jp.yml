@@ -53,6 +53,9 @@ jobs:
       - name: Apply rescan-worktrees patch
         run: git -C zed apply ../patches/rescan-worktrees.patch
 
+      - name: Apply single-instance patch (enable instance reuse on Dev channel)
+        run: git -C zed apply ../patches/single-instance-dev.patch
+
       - name: Use stable (black) app icon instead of dev icon
         shell: pwsh
         run: Copy-Item zed/crates/zed/resources/windows/app-icon.ico zed/crates/zed/resources/windows/app-icon-dev.ico -Force
