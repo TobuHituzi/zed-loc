@@ -1,5 +1,5 @@
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 3e31be7..932ca63 100644
+index 3e31be7..50a7a34 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
 @@ -451,6 +451,8 @@ actions!(
@@ -26,7 +26,7 @@ index 3e31be7..932ca63 100644
          workspace.register_action(|workspace, action: &Rename, window, cx| {
              workspace.open_panel::<ProjectPanel>(window, cx);
              if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
-@@ -1685,6 +1695,26 @@ impl ProjectPanel {
+@@ -1685,6 +1695,36 @@ impl ProjectPanel {
          self.expand_worktree_roots(roots, window, cx);
      }
  
@@ -44,7 +44,17 @@ index 3e31be7..932ca63 100644
 +        for worktree in worktrees {
 +            worktree.update(cx, |worktree, _cx| {
 +                if let Some(local) = worktree.as_local() {
-+                    local.refresh_entries_for_paths(vec![RelPath::empty().into()]);
++                    // Refresh every known directory, not just the worktree
++                    // root, so that changes inside subfolders are picked up
++                    // too (e.g. on rclone mounts, where no fs events arrive).
++                    let snapshot = worktree.snapshot();
++                    let mut paths: Vec<Arc<RelPath>> = vec![RelPath::empty().into()];
++                    paths.extend(
++                        snapshot
++                            .directories(true, 0)
++                            .map(|entry| entry.path.clone()),
++                    );
++                    local.refresh_entries_for_paths(paths);
 +                }
 +            });
 +        }
@@ -53,7 +63,7 @@ index 3e31be7..932ca63 100644
      fn expand_all_for_entry_and_refresh(
          &mut self,
          worktree_id: WorktreeId,
-@@ -7654,7 +7684,7 @@ impl Render for ProjectPanel {
+@@ -7654,7 +7694,7 @@ impl Render for ProjectPanel {
                      }
                  }));
              }
@@ -62,7 +72,7 @@ index 3e31be7..932ca63 100644
                  .id("project-panel")
                  .group("project-panel")
                  .when(panel_settings.drag_and_drop, |this| {
-@@ -7747,6 +7777,20 @@ impl Render for ProjectPanel {
+@@ -7747,6 +7787,20 @@ impl Render for ProjectPanel {
                          .on_action(cx.listener(Self::download_from_remote))
                  })
                  .track_focus(&self.focus_handle(cx))
@@ -83,7 +93,7 @@ index 3e31be7..932ca63 100644
                  .child(
                      v_flex()
                          .child(
-@@ -8137,7 +8181,9 @@ impl Render for ProjectPanel {
+@@ -8137,7 +8191,9 @@ impl Render for ProjectPanel {
                                      ))
                                  }),
                          )
