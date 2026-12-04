@@ -1,8 +1,8 @@
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 3e31be7..50a7a34 100644
+index 2956f6e..9ab4244 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
-@@ -451,6 +451,8 @@ actions!(
+@@ -453,6 +453,8 @@ actions!(
          SelectPrevDirectory,
          /// Opens a diff view to compare two marked files.
          CompareMarkedFiles,
@@ -11,7 +11,7 @@ index 3e31be7..50a7a34 100644
          /// Undoes the last file operation.
          Undo,
          /// Redoes the last undone file operation.
-@@ -563,6 +565,14 @@ pub fn init(cx: &mut App) {
+@@ -565,6 +567,14 @@ pub fn init(cx: &mut App) {
              }
          });
  
@@ -26,7 +26,7 @@ index 3e31be7..50a7a34 100644
          workspace.register_action(|workspace, action: &Rename, window, cx| {
              workspace.open_panel::<ProjectPanel>(window, cx);
              if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
-@@ -1685,6 +1695,36 @@ impl ProjectPanel {
+@@ -1690,6 +1700,30 @@ impl ProjectPanel {
          self.expand_worktree_roots(roots, window, cx);
      }
  
@@ -44,17 +44,11 @@ index 3e31be7..50a7a34 100644
 +        for worktree in worktrees {
 +            worktree.update(cx, |worktree, _cx| {
 +                if let Some(local) = worktree.as_local() {
-+                    // Refresh every known directory, not just the worktree
-+                    // root, so that changes inside subfolders are picked up
-+                    // too (e.g. on rclone mounts, where no fs events arrive).
-+                    let snapshot = worktree.snapshot();
-+                    let mut paths: Vec<Arc<RelPath>> = vec![RelPath::empty().into()];
-+                    paths.extend(
-+                        snapshot
-+                            .directories(true, 0)
-+                            .map(|entry| entry.path.clone()),
-+                    );
-+                    local.refresh_entries_for_paths(paths);
++                    // Re-read the whole worktree from disk (like the initial
++                    // scan). A plain refresh only re-stats known entries and
++                    // cannot discover changes inside directories, which is
++                    // the norm on mounts that deliver no fs events (rclone).
++                    local.rescan_all_entries();
 +                }
 +            });
 +        }
@@ -63,7 +57,7 @@ index 3e31be7..50a7a34 100644
      fn expand_all_for_entry_and_refresh(
          &mut self,
          worktree_id: WorktreeId,
-@@ -7654,7 +7694,7 @@ impl Render for ProjectPanel {
+@@ -7682,7 +7716,7 @@ impl Render for ProjectPanel {
                      }
                  }));
              }
@@ -72,7 +66,7 @@ index 3e31be7..50a7a34 100644
                  .id("project-panel")
                  .group("project-panel")
                  .when(panel_settings.drag_and_drop, |this| {
-@@ -7747,6 +7787,20 @@ impl Render for ProjectPanel {
+@@ -7778,6 +7812,20 @@ impl Render for ProjectPanel {
                          .on_action(cx.listener(Self::download_from_remote))
                  })
                  .track_focus(&self.focus_handle(cx))
@@ -93,7 +87,7 @@ index 3e31be7..50a7a34 100644
                  .child(
                      v_flex()
                          .child(
-@@ -8137,7 +8191,9 @@ impl Render for ProjectPanel {
+@@ -8168,7 +8216,9 @@ impl Render for ProjectPanel {
                                      ))
                                  }),
                          )
@@ -104,36 +98,110 @@ index 3e31be7..50a7a34 100644
                  )
                  .custom_scrollbars(
                      {
-diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index f194480..0ea32e9 100644
---- a/crates/workspace/src/workspace.rs
-+++ b/crates/workspace/src/workspace.rs
-@@ -11839,6 +11839,28 @@ pub fn open_paths(
-             }
-         }
+diff --git a/crates/worktree/src/worktree.rs b/crates/worktree/src/worktree.rs
+index 25586bb..5bcf3f1 100644
+--- a/crates/worktree/src/worktree.rs
++++ b/crates/worktree/src/worktree.rs
+@@ -163,6 +163,7 @@ pub struct PathPrefixScanRequest {
  
-+        // Fork patch (zed-loc): second-chance reuse for externally opened
-+        // files. Some environments (notably FUSE/network mounts on Windows)
-+        // report file metadata in ways that make the fallback above miss,
-+        // so every externally opened file lands in a new window. If the OS
-+        // says every requested path is a file and a local workspace window
-+        // exists, open the files there, unless a new window was explicitly
-+        // requested (workspace matching disabled or NewWindow mode).
-+        if reuse_target.is_none()
-+            && open_options.workspace_matching != WorkspaceMatching::None
-+            && open_options.open_mode != OpenMode::NewWindow
-+            && !abs_paths.is_empty()
-+            && abs_paths
-+                .iter()
-+                .all(|path| std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false))
-+        {
-+            reuse_target = cx
-+                .update(|cx| {
-+                    preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
-+                })
-+                .or(reuse_target);
-+        }
+ struct ScanRequest {
+     relative_paths: Vec<Arc<RelPath>>,
++    recursive: bool,
+     done: SmallVec<[barrier::Sender; 1]>,
+ }
+ 
+@@ -2154,6 +2155,23 @@ impl LocalWorktree {
+         self.scan_requests_tx
+             .try_send(ScanRequest {
+                 relative_paths: paths,
++                recursive: false,
++                done: smallvec![tx],
++            })
++            .ok();
++        rx
++    }
 +
-         // Fallback for directories: when no flag is specified and no existing
-         // workspace matched, check the user's setting to decide whether to add
-         // the directory as a new workspace in the active window's MultiWorkspace
++    /// Re-reads the entire worktree from disk, like the initial scan.
++    /// Unlike `refresh_entries_for_paths`, this discovers files that were
++    /// added or removed inside already-known directories, which is needed
++    /// on filesystems that deliver no change events (e.g. FUSE mounts).
++    pub fn rescan_all_entries(&self) -> barrier::Receiver {
++        let (tx, rx) = barrier::channel();
++        self.scan_requests_tx
++            .try_send(ScanRequest {
++                relative_paths: vec![RelPath::empty().into()],
++                recursive: true,
+                 done: smallvec![tx],
+             })
+             .ok();
+@@ -4735,7 +4753,11 @@ impl BackgroundScanner {
+                 // these before handling changes reported by the filesystem.
+                 request = self.next_scan_request().fuse() => {
+                     let Ok(request) = request else { break };
+-                    if !self.process_scan_request(request, false).await {
++                    if request.recursive {
++                        if !self.process_rescan_request(request).await {
++                            return;
++                        }
++                    } else if !self.process_scan_request(request, false).await {
+                         return;
+                     }
+                 }
+@@ -4870,6 +4892,41 @@ impl BackgroundScanner {
+         self.send_status_update(scanning, request.done, &[]).await
+     }
+ 
++    /// Handles a full-rescan request by re-reading the whole worktree from
++    /// disk, mirroring the initial scan. This discovers files that were
++    /// added or removed inside already-known directories, which a plain
++    /// refresh cannot do. Runs in the scanner's main loop (like the initial
++    /// scan) because `scan_dirs` futures are not `Send` and therefore
++    /// cannot be awaited from `process_scan_request`.
++    async fn process_rescan_request(&self, request: ScanRequest) -> bool {
++        log::debug!("full rescan of the worktree requested");
++        let root_abs_path = self.state.lock().await.snapshot.abs_path.clone();
++        let (scan_job_tx, scan_job_rx) = async_channel::unbounded();
++        {
++            let mut state = self.state.lock().await;
++            state.snapshot.scan_id += 1;
++            if let Some(root_entry) = state.snapshot.root_entry().cloned() {
++                if root_entry.is_dir() && state.scanning_enabled {
++                    state
++                        .enqueue_scan_dir(
++                            root_abs_path.as_path().into(),
++                            &root_entry,
++                            &scan_job_tx,
++                            self.fs.as_ref(),
++                        )
++                        .await;
++                }
++            }
++        }
++        drop(scan_job_tx);
++        self.scan_dirs(false, scan_job_rx).await;
++        {
++            let mut state = self.state.lock().await;
++            state.snapshot.completed_scan_id = state.snapshot.scan_id;
++        }
++        self.send_status_update(false, request.done, &[]).await
++    }
++
+     fn normalized_events_for_worktree(
+         state: &BackgroundScannerState,
+         root_canonical_path: &SanitizedPath,
+@@ -8090,6 +8147,7 @@ mod tests {
+                 .process_scan_request(
+                     ScanRequest {
+                         relative_paths: vec![rel_path(".gitignore").into_arc()],
++                        recursive: false,
+                         done: SmallVec::new(),
+                     },
+                     true,
+@@ -8125,6 +8183,7 @@ mod tests {
+             scanner
+                 .process_scan_request(
+                     ScanRequest {
++                        recursive: false,
+                         relative_paths: [
+                             "gone.txt",
+                             "renamed.txt",
