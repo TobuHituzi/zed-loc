@@ -205,3 +205,54 @@ index 25586bb..5bcf3f1 100644
                          relative_paths: [
                              "gone.txt",
                              "renamed.txt",
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 9b86cc5..ddcef04 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -1692,6 +1692,7 @@ pub struct Workspace {
+     app_state: Arc<AppState>,
+     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
+     _subscriptions: Vec<Subscription>,
++    last_auto_rescan: Option<std::time::Instant>,
+     _apply_leader_updates: Task<Result<()>>,
+     _observe_current_user: Task<Result<()>>,
+     _schedule_serialize_workspace: Option<Task<()>>,
+@@ -2196,6 +2197,7 @@ impl Workspace {
+             _schedule_serialize_ssh_paths: None,
+             leader_updates_tx,
+             _subscriptions: subscriptions,
++            last_auto_rescan: None,
+             pane_history_timestamp,
+             workspace_actions: Default::default(),
+             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
+@@ -7744,6 +7746,30 @@ impl Workspace {
+                 cx.background_spawn(async move { db.update_timestamp(database_id).await })
+                     .detach();
+             }
++
++            // Fork patch (zed-loc): when the window gains focus, fully
++            // rescan local worktrees so that server-side changes become
++            // visible without a restart on mounts that deliver no fs
++            // events (rclone). Throttled to once every 10 seconds.
++            let now = std::time::Instant::now();
++            let due = self
++                .last_auto_rescan
++                .map_or(true, |last| now.duration_since(last).as_secs() >= 10);
++            if due {
++                self.last_auto_rescan = Some(now);
++                let worktrees = self
++                    .project
++                    .read(cx)
++                    .visible_worktrees(cx)
++                    .collect::<Vec<_>>();
++                for worktree in worktrees {
++                    worktree.update(cx, |worktree, _cx| {
++                        if let Some(local) = worktree.as_local() {
++                            local.rescan_all_entries();
++                        }
++                    });
++                }
++            }
+         } else {
+             // When window is deactivated, flush any deferred saves since focus has left the window
+             self.flush_deferred_saves(window, cx);
