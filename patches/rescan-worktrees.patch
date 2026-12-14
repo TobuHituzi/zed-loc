@@ -99,7 +99,7 @@ index 2956f6e..9ab4244 100644
                  .custom_scrollbars(
                      {
 diff --git a/crates/worktree/src/worktree.rs b/crates/worktree/src/worktree.rs
-index 25586bb..5bcf3f1 100644
+index 25586bb..bcade2c 100644
 --- a/crates/worktree/src/worktree.rs
 +++ b/crates/worktree/src/worktree.rs
 @@ -163,6 +163,7 @@ pub struct PathPrefixScanRequest {
@@ -134,7 +134,31 @@ index 25586bb..5bcf3f1 100644
                  done: smallvec![tx],
              })
              .ok();
-@@ -4735,7 +4753,11 @@ impl BackgroundScanner {
+@@ -3327,6 +3345,7 @@ impl BackgroundScannerState {
+         entry: &Entry,
+         scan_job_tx: &Sender<ScanJob>,
+         fs: &dyn Fs,
++        prune_missing: bool,
+     ) {
+         let path = entry.path.clone();
+         let ignore_stack = self
+@@ -3345,6 +3364,7 @@ impl BackgroundScannerState {
+                     scan_queue: scan_job_tx.clone(),
+                     ancestor_inodes,
+                     is_external: entry.is_external,
++                    prune_missing,
+                 })
+                 .unwrap();
+         }
+@@ -4634,6 +4654,7 @@ impl BackgroundScanner {
+                             &root_entry,
+                             &scan_job_tx,
+                             self.fs.as_ref(),
++                            false,
+                         )
+                         .await;
+                 }
+@@ -4735,7 +4756,11 @@ impl BackgroundScanner {
                  // these before handling changes reported by the filesystem.
                  request = self.next_scan_request().fuse() => {
                      let Ok(request) = request else { break };
@@ -147,7 +171,7 @@ index 25586bb..5bcf3f1 100644
                          return;
                      }
                  }
-@@ -4870,6 +4892,41 @@ impl BackgroundScanner {
+@@ -4870,6 +4895,48 @@ impl BackgroundScanner {
          self.send_status_update(scanning, request.done, &[]).await
      }
  
@@ -172,6 +196,7 @@ index 25586bb..5bcf3f1 100644
 +                            &root_entry,
 +                            &scan_job_tx,
 +                            self.fs.as_ref(),
++                            true,
 +                        )
 +                        .await;
 +                }
@@ -182,6 +207,12 @@ index 25586bb..5bcf3f1 100644
 +        {
 +            let mut state = self.state.lock().await;
 +            state.snapshot.completed_scan_id = state.snapshot.scan_id;
++            // Fork patch (zed-loc): rotate removed entries like
++            // `process_events`, so IDs pruned during the rescan don't linger.
++            let dropped_entries = state.removed_entries.rotate().collect::<Vec<_>>();
++            for entry in dropped_entries {
++                state.scanned_dirs.remove(&entry.id);
++            }
 +        }
 +        self.send_status_update(false, request.done, &[]).await
 +    }
@@ -189,7 +220,198 @@ index 25586bb..5bcf3f1 100644
      fn normalized_events_for_worktree(
          state: &BackgroundScannerState,
          root_canonical_path: &SanitizedPath,
-@@ -8090,6 +8147,7 @@ mod tests {
+@@ -5410,6 +5477,7 @@ impl BackgroundScanner {
+                                 entry,
+                                 &scan_job_tx,
+                                 self.fs.as_ref(),
++                                false,
+                             )
+                             .await;
+                         state.paths_to_scan.insert(path.clone());
+@@ -5551,6 +5619,11 @@ impl BackgroundScanner {
+         let mut root_canonical_path = None;
+         let mut new_entries: Vec<Entry> = Vec::new();
+         let mut new_jobs: Vec<Option<ScanJob>> = Vec::new();
++        // Fork patch (zed-loc): tracks what this enumeration actually saw so
++        // a rescan can prune missing children, but only when the
++        // enumeration was complete (see the pruning block below).
++        let mut seen_child_paths: HashSet<Arc<RelPath>> = HashSet::default();
++        let mut enumeration_complete = true;
+ 
+         // Watch before reading so a child created after enumeration still
+         // produces an event.
+@@ -5597,21 +5670,22 @@ impl BackgroundScanner {
+             }
+         }
+ 
+-        let mut child_paths = self
++        let mut child_paths = Vec::new();
++        for entry in self
+             .fs
+             .read_dir(&job.abs_path)
+             .await?
+-            .filter_map(|entry| async {
+-                match entry {
+-                    Ok(entry) => Some(entry),
+-                    Err(error) => {
+-                        log::error!("error processing entry {:?}", error);
+-                        None
+-                    }
+-                }
+-            })
+             .collect::<Vec<_>>()
+-            .await;
++            .await
++        {
++            match entry {
++                Ok(entry) => child_paths.push(entry),
++                Err(error) => {
++                    log::error!("error processing entry {:?}", error);
++                    enumeration_complete = false;
++                }
++            }
++        }
+ 
+         // Siblings sorted by name are in `RelPath` order, which leaves little
+         // sorting for `populate_dir` to do while it holds the lock.
+@@ -5639,6 +5713,7 @@ impl BackgroundScanner {
+                 .to_str()
+                 .and_then(|name| Some(job.path.join(RelPath::from_unix_str(name).ok()?)))
+             else {
++                enumeration_complete = false;
+                 continue;
+             };
+             let child_path: Arc<RelPath> = child_path.into();
+@@ -5677,6 +5752,7 @@ impl BackgroundScanner {
+             // `job.path` was checked above, so only the child can match.
+             if self.settings.file_scan_exclusions.is_match(&child_path) {
+                 log::debug!("skipping excluded child entry {child_path:?}");
++                seen_child_paths.insert(child_path.clone());
+ 
+                 self.state
+                     .lock()
+@@ -5691,9 +5767,13 @@ impl BackgroundScanner {
+ 
+             let child_metadata = match self.fs.metadata(&child_abs_path).await {
+                 Ok(Some(metadata)) => metadata,
+-                Ok(None) => continue,
++                Ok(None) => {
++                    enumeration_complete = false;
++                    continue;
++                }
+                 Err(err) => {
+                     log::error!("error processing {:?}: {err:#}", child_abs_path.display());
++                    enumeration_complete = false;
+                     continue;
+                 }
+             };
+@@ -5713,6 +5793,7 @@ impl BackgroundScanner {
+                     Ok(path) => path,
+                     Err(err) => {
+                         log::error!("error reading target of symlink {child_abs_path:?}: {err:#}",);
++                        enumeration_complete = false;
+                         continue;
+                     }
+                 };
+@@ -5725,6 +5806,7 @@ impl BackgroundScanner {
+                         Ok(path) => root_canonical_path.insert(path),
+                         Err(err) => {
+                             log::error!("error canonicalizing root {:?}: {:?}", root_abs_path, err);
++                            enumeration_complete = false;
+                             continue;
+                         }
+                     },
+@@ -5771,6 +5853,7 @@ impl BackgroundScanner {
+                         },
+                         ancestor_inodes,
+                         scan_queue: job.scan_queue.clone(),
++                        prune_missing: job.prune_missing,
+                     }));
+                 }
+             } else {
+@@ -5791,10 +5874,44 @@ impl BackgroundScanner {
+                 child_entry.is_hidden = true;
+             }
+ 
++            seen_child_paths.insert(child_entry.path.clone());
+             new_entries.push(child_entry);
+         }
+ 
+         let mut state = self.state.lock().await;
++        // Fork patch (zed-loc): a full rescan re-enumerates this directory,
++        // so snapshot entries for children that are no longer present are
++        // stale (and a child whose kind changed dir<->file leaves its old
++        // subtree orphaned). Prune them before reusing entry ids below, so
++        // a rename within this directory can reclaim its old id. Only
++        // direct children of this scanned directory are considered, and
++        // only when the enumeration above was complete.
++        if job.prune_missing && enumeration_complete {
++            let new_is_dir_by_path: HashMap<Arc<RelPath>, bool> = new_entries
++                .iter()
++                .map(|entry| (entry.path.clone(), entry.is_dir()))
++                .collect();
++            let old_children: Vec<(Arc<RelPath>, bool)> = state
++                .snapshot
++                .child_entries(&job.path)
++                .map(|entry| (entry.path.clone(), entry.is_dir()))
++                .collect();
++            for (old_path, old_is_dir) in old_children {
++                let is_missing = !seen_child_paths.contains(&old_path);
++                let kind_changed = new_is_dir_by_path
++                    .get(&old_path)
++                    .is_some_and(|new_is_dir| *new_is_dir != old_is_dir);
++                if !is_missing && !kind_changed {
++                    continue;
++                }
++                if kind_changed && state.snapshot.child_entries(&old_path).next().is_none() {
++                    // No loaded descendants to orphan; `populate_dir`
++                    // replaces the entry at this path in place.
++                    continue;
++                }
++                state.remove_path_from_snapshot_and_unwatch(&old_path, self.watcher.as_ref(), true);
++            }
++        }
+         // Ids are only reused from removed entries and from children loaded
+         // earlier. The initial scan has neither, so it skips the lookups.
+         let may_reuse_entry_ids = !state.removed_entries.is_empty()
+@@ -5946,6 +6063,7 @@ impl BackgroundScanner {
+                                     &fs_entry,
+                                     scan_queue_tx,
+                                     self.fs.as_ref(),
++                                    false,
+                                 )
+                                 .await;
+                         } else {
+@@ -6270,6 +6388,7 @@ impl BackgroundScanner {
+                                 &entry,
+                                 &job.scan_queue,
+                                 self.fs.as_ref(),
++                                false,
+                             )
+                             .await;
+                     }
+@@ -6544,6 +6663,10 @@ impl BackgroundScanner {
+     async fn next_scan_request(&self) -> Result<ScanRequest> {
+         let mut request = self.scan_requests_rx.recv().await?;
+         while let Ok(next_request) = self.scan_requests_rx.try_recv() {
++            // Fork patch (zed-loc): a recursive rescan is a superset of a
++            // plain refresh, so merging keeps the stronger request instead
++            // of letting whichever was queued first demote the other.
++            request.recursive |= next_request.recursive;
+             request.relative_paths.extend(next_request.relative_paths);
+             request.done.extend(next_request.done);
+         }
+@@ -6796,6 +6919,9 @@ struct ScanJob {
+     scan_queue: Sender<ScanJob>,
+     ancestor_inodes: TreeSet<u64>,
+     is_external: bool,
++    // Fork patch (zed-loc): only the full-rescan root job (and its
++    // descendants) prune children that are no longer on disk.
++    prune_missing: bool,
+ }
+ 
+ struct UpdateIgnoreStatusJob {
+@@ -8090,6 +8216,7 @@ mod tests {
                  .process_scan_request(
                      ScanRequest {
                          relative_paths: vec![rel_path(".gitignore").into_arc()],
@@ -197,7 +419,7 @@ index 25586bb..5bcf3f1 100644
                          done: SmallVec::new(),
                      },
                      true,
-@@ -8125,6 +8183,7 @@ mod tests {
+@@ -8125,6 +8252,7 @@ mod tests {
              scanner
                  .process_scan_request(
                      ScanRequest {
@@ -205,6 +427,332 @@ index 25586bb..5bcf3f1 100644
                          relative_paths: [
                              "gone.txt",
                              "renamed.txt",
+@@ -8205,6 +8333,325 @@ mod tests {
+         }
+     }
+ 
++    #[gpui::test]
++    async fn test_rescan_prunes_deleted_entries(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({
++                "keep.txt": "keep",
++                "gone.txt": "gone",
++                "renamed.txt": "renamed",
++
++                "directory": { "child.txt": "child", "gone_child.txt": "gone child" },
++                "removed": { "child.txt": "child" },
++                "replaced": { "child.txt": "child" },
++            }),
++        )
++        .await;
++        let tree = Worktree::local(
++            Path::new(path!("/root")),
++            true,
++            fs.clone(),
++            Arc::default(),
++            true,
++            WorktreeId::from_proto(0),
++            &mut cx.to_async(),
++        )
++        .await
++        .unwrap();
++        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
++            .await;
++        let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
++        // Keep the sender alive: `scan_dirs` workers stop as soon as the
++        // request channel closes, which would leave the scan jobs unrun.
++        let (_scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
++        let scanner = tree.update(cx, |tree, cx| {
++            let tree = tree.as_local_mut().unwrap();
++            tree._background_scanner_tasks.clear();
++            BackgroundScanner {
++                state: async_lock::Mutex::new(BackgroundScannerState {
++                    snapshot: tree.snapshot.clone(),
++                    prev_snapshot: tree.snapshot.snapshot.clone(),
++                    symlink_paths_by_target: HashMap::default(),
++                    scanned_dirs: HashSet::default(),
++                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
++                    path_prefixes_to_scan: HashSet::default(),
++                    paths_to_scan: HashSet::default(),
++                    removed_entries: RemovedEntries::default(),
++                    changed_paths: Vec::new(),
++                    scanning_enabled: true,
++                }),
++                fs: fs.clone(),
++                fs_case_sensitive: tree.fs_case_sensitive,
++                status_updates_tx,
++                executor: cx.background_executor().clone(),
++                scan_requests_rx,
++                path_prefixes_to_scan_rx: async_channel::unbounded().1,
++                next_entry_id: tree.next_entry_id.clone(),
++                phase: BackgroundScannerPhase::Events,
++                watcher: Arc::new(NullWatcher),
++                settings: tree.settings.clone(),
++                share_private_files: tree.share_private_files,
++                track_git_repositories: true,
++                is_single_file: false,
++                defer_watch: false,
++            }
++        });
++        let (keep_entry_id, renamed_entry_id, child_entry_id) = {
++            let state = scanner.state.lock().await;
++            (
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("keep.txt"))
++                    .unwrap()
++                    .id,
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("renamed.txt"))
++                    .unwrap()
++                    .id,
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("directory/child.txt"))
++                    .unwrap()
++                    .id,
++            )
++        };
++
++        fs.remove_file(Path::new(path!("/root/gone.txt")), RemoveOptions::default())
++            .await
++            .unwrap();
++        fs.remove_file(
++            Path::new(path!("/root/directory/gone_child.txt")),
++            RemoveOptions::default(),
++        )
++        .await
++        .unwrap();
++        fs.rename(
++            Path::new(path!("/root/renamed.txt")),
++            Path::new(path!("/root/moved.txt")),
++            RenameOptions::default(),
++        )
++        .await
++        .unwrap();
++        fs.insert_file(path!("/root/added.txt"), b"added".to_vec())
++            .await;
++        fs.insert_file(
++            path!("/root/directory/new_child.txt"),
++            b"new child".to_vec(),
++        )
++        .await;
++        fs.remove_dir(
++            Path::new(path!("/root/removed")),
++            RemoveOptions {
++                recursive: true,
++                ..RemoveOptions::default()
++            },
++        )
++        .await
++        .unwrap();
++        fs.remove_dir(
++            Path::new(path!("/root/replaced")),
++            RemoveOptions {
++                recursive: true,
++                ..RemoveOptions::default()
++            },
++        )
++        .await
++        .unwrap();
++        fs.insert_file(path!("/root/replaced"), b"file".to_vec())
++            .await;
++
++        assert!(
++            scanner
++                .process_rescan_request(ScanRequest {
++                    relative_paths: Vec::new(),
++                    recursive: true,
++                    done: SmallVec::new(),
++                })
++                .await
++        );
++        let rescanned_snapshot = scanner.state.lock().await.snapshot.clone();
++        let expected_paths = [
++            "added.txt",
++            "directory",
++            "directory/child.txt",
++            "directory/new_child.txt",
++            "keep.txt",
++            "moved.txt",
++            "replaced",
++        ]
++        .map(rel_path);
++        assert_eq!(
++            rescanned_snapshot.paths().collect::<Vec<_>>(),
++            expected_paths,
++        );
++        assert_eq!(
++            rescanned_snapshot
++                .entry_for_path(rel_path("keep.txt"))
++                .unwrap()
++                .id,
++            keep_entry_id,
++        );
++        assert_eq!(
++            rescanned_snapshot
++                .entry_for_path(rel_path("moved.txt"))
++                .unwrap()
++                .id,
++            renamed_entry_id,
++            "a rename within the rescanned directory reuses the old entry id",
++        );
++        assert_eq!(
++            rescanned_snapshot
++                .entry_for_path(rel_path("directory/child.txt"))
++                .unwrap()
++                .id,
++            child_entry_id,
++        );
++        assert!(
++            rescanned_snapshot
++                .entry_for_path(rel_path("replaced"))
++                .unwrap()
++                .is_file(),
++            "the directory replaced by a file is now a file entry",
++        );
++        rescanned_snapshot.check_invariants(false);
++
++        // An incomplete enumeration must not prune: deleting `keep.txt`
++        // while a dangling symlink (whose metadata resolves to `None`)
++        // breaks the root enumeration leaves every entry in place.
++        fs.remove_file(Path::new(path!("/root/keep.txt")), RemoveOptions::default())
++            .await
++            .unwrap();
++        fs.create_symlink(Path::new(path!("/root/broken")), "missing-target".into())
++            .await
++            .unwrap();
++        assert!(
++            scanner
++                .process_rescan_request(ScanRequest {
++                    relative_paths: Vec::new(),
++                    recursive: true,
++                    done: SmallVec::new(),
++                })
++                .await
++        );
++        let incompletely_rescanned_snapshot = scanner.state.lock().await.snapshot.clone();
++        assert_eq!(
++            incompletely_rescanned_snapshot.paths().collect::<Vec<_>>(),
++            expected_paths,
++        );
++        incompletely_rescanned_snapshot.check_invariants(false);
++    }
++
++    #[gpui::test]
++    async fn test_next_scan_request_coalescing_keeps_recursive(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(path!("/root"), json!({ "file.txt": "content" }))
++            .await;
++        let tree = Worktree::local(
++            Path::new(path!("/root")),
++            true,
++            fs.clone(),
++            Arc::default(),
++            true,
++            WorktreeId::from_proto(0),
++            &mut cx.to_async(),
++        )
++        .await
++        .unwrap();
++        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
++            .await;
++        let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
++        let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
++        let scanner = tree.update(cx, |tree, cx| {
++            let tree = tree.as_local_mut().unwrap();
++            tree._background_scanner_tasks.clear();
++            BackgroundScanner {
++                state: async_lock::Mutex::new(BackgroundScannerState {
++                    snapshot: tree.snapshot.clone(),
++                    prev_snapshot: tree.snapshot.snapshot.clone(),
++                    symlink_paths_by_target: HashMap::default(),
++                    scanned_dirs: HashSet::default(),
++                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
++                    path_prefixes_to_scan: HashSet::default(),
++                    paths_to_scan: HashSet::default(),
++                    removed_entries: RemovedEntries::default(),
++                    changed_paths: Vec::new(),
++                    scanning_enabled: true,
++                }),
++                fs: fs.clone(),
++                fs_case_sensitive: tree.fs_case_sensitive,
++                status_updates_tx,
++                executor: cx.background_executor().clone(),
++                scan_requests_rx,
++                path_prefixes_to_scan_rx: async_channel::unbounded().1,
++                next_entry_id: tree.next_entry_id.clone(),
++                phase: BackgroundScannerPhase::Events,
++                watcher: Arc::new(NullWatcher),
++                settings: tree.settings.clone(),
++                share_private_files: tree.share_private_files,
++                track_git_repositories: true,
++                is_single_file: false,
++                defer_watch: false,
++            }
++        });
++
++        let plain_request = |path: &str| ScanRequest {
++            relative_paths: vec![rel_path(path).into_arc()],
++            recursive: false,
++            done: smallvec::smallvec![postage::barrier::channel().0],
++        };
++        let recursive_request = |path: &str| ScanRequest {
++            relative_paths: vec![rel_path(path).into_arc()],
++            recursive: true,
++            done: smallvec::smallvec![postage::barrier::channel().0],
++        };
++        let send_request = |request| assert!(scan_requests_tx.try_send(request).is_ok());
++
++        // A plain refresh queued ahead of a rescan must not demote it.
++        send_request(plain_request("file.txt"));
++        send_request(recursive_request("other.txt"));
++        let merged = scanner.next_scan_request().await.unwrap();
++        assert!(merged.recursive);
++        assert_eq!(merged.done.len(), 2);
++        assert_eq!(
++            merged.relative_paths,
++            vec![
++                rel_path("file.txt").into_arc(),
++                rel_path("other.txt").into_arc(),
++            ],
++        );
++
++        // Nor must a rescan lose its paths when it comes first.
++        send_request(recursive_request("file.txt"));
++        send_request(plain_request("other.txt"));
++        let merged = scanner.next_scan_request().await.unwrap();
++        assert!(merged.recursive);
++        assert_eq!(merged.done.len(), 2);
++
++        // Two plain refreshes still merge into a plain refresh.
++        send_request(plain_request("file.txt"));
++        send_request(plain_request("other.txt"));
++        let merged = scanner.next_scan_request().await.unwrap();
++        assert!(!merged.recursive);
++        assert_eq!(
++            merged.relative_paths,
++            vec![
++                rel_path("file.txt").into_arc(),
++                rel_path("other.txt").into_arc(),
++            ],
++        );
++    }
++
+     #[gpui::test]
+     async fn test_is_dot_git(cx: &mut TestAppContext) {
+         let fs = FakeFs::new(cx.background_executor.clone());
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
 index 9b86cc5..ddcef04 100644
 --- a/crates/workspace/src/workspace.rs
