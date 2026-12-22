@@ -1,8 +1,8 @@
 diff --git a/crates/zed/src/main.rs b/crates/zed/src/main.rs
-index b9eb541..4ccabd9 100644
+index e9ae5831e5..0b4376be40 100644
 --- a/crates/zed/src/main.rs
 +++ b/crates/zed/src/main.rs
-@@ -362,9 +362,7 @@ fn main() {
+@@ -365,9 +365,7 @@ fn main() {
  
      let (open_listener, mut open_rx) = OpenListener::new();
  

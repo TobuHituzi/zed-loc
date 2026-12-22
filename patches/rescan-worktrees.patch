@@ -1,5 +1,5 @@
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 2956f6e..9ab4244 100644
+index 2956f6e350..9ab4244fd8 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
 @@ -453,6 +453,8 @@ actions!(
@@ -98,8 +98,59 @@ index 2956f6e..9ab4244 100644
                  )
                  .custom_scrollbars(
                      {
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 6159572d07..c349c8294c 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -1739,6 +1739,7 @@ pub struct Workspace {
+     app_state: Arc<AppState>,
+     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
+     _subscriptions: Vec<Subscription>,
++    last_auto_rescan: Option<std::time::Instant>,
+     _apply_leader_updates: Task<Result<()>>,
+     _observe_current_user: Task<Result<()>>,
+     _schedule_serialize_workspace: Option<Task<()>>,
+@@ -2264,6 +2265,7 @@ impl Workspace {
+             _schedule_serialize_ssh_paths: None,
+             leader_updates_tx,
+             _subscriptions: subscriptions,
++            last_auto_rescan: None,
+             pane_history_timestamp,
+             workspace_actions: Default::default(),
+             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
+@@ -7805,6 +7807,30 @@ impl Workspace {
+                 cx.background_spawn(async move { db.update_timestamp(database_id).await })
+                     .detach();
+             }
++
++            // Fork patch (zed-loc): when the window gains focus, fully
++            // rescan local worktrees so that server-side changes become
++            // visible without a restart on mounts that deliver no fs
++            // events (rclone). Throttled to once every 10 seconds.
++            let now = std::time::Instant::now();
++            let due = self
++                .last_auto_rescan
++                .map_or(true, |last| now.duration_since(last).as_secs() >= 10);
++            if due {
++                self.last_auto_rescan = Some(now);
++                let worktrees = self
++                    .project
++                    .read(cx)
++                    .visible_worktrees(cx)
++                    .collect::<Vec<_>>();
++                for worktree in worktrees {
++                    worktree.update(cx, |worktree, _cx| {
++                        if let Some(local) = worktree.as_local() {
++                            local.rescan_all_entries();
++                        }
++                    });
++                }
++            }
+         } else {
+             // When window is deactivated, flush any deferred saves since focus has left the window
+             self.flush_deferred_saves(window, cx);
 diff --git a/crates/worktree/src/worktree.rs b/crates/worktree/src/worktree.rs
-index 25586bb..bcade2c 100644
+index 25586bbd04..f72878bbe3 100644
 --- a/crates/worktree/src/worktree.rs
 +++ b/crates/worktree/src/worktree.rs
 @@ -163,6 +163,7 @@ pub struct PathPrefixScanRequest {
@@ -110,7 +161,29 @@ index 25586bb..bcade2c 100644
      done: SmallVec<[barrier::Sender; 1]>,
  }
  
-@@ -2154,6 +2155,23 @@ impl LocalWorktree {
+@@ -288,6 +289,13 @@ struct BackgroundScannerState {
+     changed_paths: Vec<Arc<RelPath>>,
+     prev_snapshot: Snapshot,
+     scanning_enabled: bool,
++    // Fork patch (zed-loc): a full-rescan request consumed by a worker
++    // inside `scan_dirs`/`update_ignore_statuses_for_paths` while another
++    // scan is in progress. Those workers cannot run a nested full scan
++    // (see `process_rescan_request`), so the request is parked here and
++    // drained by the scanner's main loop once the in-progress scan
++    // finishes, instead of being downgraded to a plain refresh.
++    pending_rescan_request: Option<ScanRequest>,
+ }
+ 
+ /// The entries that were removed from the snapshot as part of the current
+@@ -1414,6 +1422,7 @@ impl LocalWorktree {
+                         paths_to_scan: Default::default(),
+                         removed_entries: RemovedEntries::default(),
+                         changed_paths: Default::default(),
++                        pending_rescan_request: None,
+                     }),
+                     phase: BackgroundScannerPhase::InitialScan,
+                     share_private_files,
+@@ -2154,6 +2163,23 @@ impl LocalWorktree {
          self.scan_requests_tx
              .try_send(ScanRequest {
                  relative_paths: paths,
@@ -134,7 +207,7 @@ index 25586bb..bcade2c 100644
                  done: smallvec![tx],
              })
              .ok();
-@@ -3327,6 +3345,7 @@ impl BackgroundScannerState {
+@@ -3327,6 +3353,7 @@ impl BackgroundScannerState {
          entry: &Entry,
          scan_job_tx: &Sender<ScanJob>,
          fs: &dyn Fs,
@@ -142,7 +215,7 @@ index 25586bb..bcade2c 100644
      ) {
          let path = entry.path.clone();
          let ignore_stack = self
-@@ -3345,6 +3364,7 @@ impl BackgroundScannerState {
+@@ -3345,6 +3372,7 @@ impl BackgroundScannerState {
                      scan_queue: scan_job_tx.clone(),
                      ancestor_inodes,
                      is_external: entry.is_external,
@@ -150,7 +223,7 @@ index 25586bb..bcade2c 100644
                  })
                  .unwrap();
          }
-@@ -4634,6 +4654,7 @@ impl BackgroundScanner {
+@@ -4634,6 +4662,7 @@ impl BackgroundScanner {
                              &root_entry,
                              &scan_job_tx,
                              self.fs.as_ref(),
@@ -158,7 +231,19 @@ index 25586bb..bcade2c 100644
                          )
                          .await;
                  }
-@@ -4735,7 +4756,11 @@ impl BackgroundScanner {
+@@ -4730,12 +4759,23 @@ impl BackgroundScanner {
+         let mut root_path_missing = false;
+ 
+         loop {
++            // Fork patch (zed-loc): honour any full rescan that arrived
++            // while a scan was running and was deferred by a scan worker
++            // (see `defer_rescan_request`). Draining here, once the
++            // in-progress scan has finished, avoids a nested scan.
++            if !self.process_pending_rescan_requests().await {
++                return;
++            }
+             select_biased! {
+                 // Process any path refresh requests from the worktree. Prioritize
                  // these before handling changes reported by the filesystem.
                  request = self.next_scan_request().fuse() => {
                      let Ok(request) = request else { break };
@@ -171,7 +256,7 @@ index 25586bb..bcade2c 100644
                          return;
                      }
                  }
-@@ -4870,6 +4895,48 @@ impl BackgroundScanner {
+@@ -4870,6 +4910,223 @@ impl BackgroundScanner {
          self.send_status_update(scanning, request.done, &[]).await
      }
  
@@ -204,6 +289,16 @@ index 25586bb..bcade2c 100644
 +        }
 +        drop(scan_job_tx);
 +        self.scan_dirs(false, scan_job_rx).await;
++        // Fork patch (zed-loc): the rescan above prunes stale `.gitignore`
++        // entries, but survivors were inserted with the ignore stack from
++        // before this rescan, and a `.git` directory that is gone is only
++        // preserved (not reaped) by pruning. Perform the same cleanup that
++        // upstream's fs-event deletion path performs in `process_events`
++        // (`update_git_repositories` reap + ignore-status recompute), so a
++        // deleted `.gitignore` un-ignores its files and a deleted `.git`
++        // drops its repository. Gated inside the helper so ordinary rescans
++        // with no such deletions are unchanged.
++        self.reconcile_git_state_after_rescan().await;
 +        {
 +            let mut state = self.state.lock().await;
 +            state.snapshot.completed_scan_id = state.snapshot.scan_id;
@@ -217,10 +312,175 @@ index 25586bb..bcade2c 100644
 +        self.send_status_update(false, request.done, &[]).await
 +    }
 +
++    // Fork patch (zed-loc): park a full-rescan request that was consumed by
++    // a scan worker mid-scan. Merging mirrors `next_scan_request`'s
++    // coalescing: `recursive` stays set and every `done` barrier is kept, so
++    // coalesced plain refreshes are covered by the rescan (a superset) and
++    // their callers are still released.
++    async fn defer_rescan_request(&self, request: ScanRequest) {
++        let mut state = self.state.lock().await;
++        match &mut state.pending_rescan_request {
++            Some(pending) => {
++                pending.recursive = true;
++                pending.relative_paths.extend(request.relative_paths);
++                pending.done.extend(request.done);
++            }
++            None => state.pending_rescan_request = Some(request),
++        }
++    }
++
++    async fn take_pending_rescan_request(&self) -> Option<ScanRequest> {
++        self.state.lock().await.pending_rescan_request.take()
++    }
++
++    // Fork patch (zed-loc): run deferred full rescans one at a time from the
++    // scanner's main loop, after the scan that was in progress when they
++    // arrived has finished. The pending request is taken before it runs, so
++    // the same request can never be handled twice; a request that arrives
++    // during a deferred rescan itself is deferred by its workers and picked
++    // up by the next iteration of this loop. That cannot spin without new
++    // requests arriving, and each iteration performs a full scan.
++    async fn process_pending_rescan_requests(&self) -> bool {
++        while let Some(request) = self.take_pending_rescan_request().await {
++            if !self.process_rescan_request(request).await {
++                return false;
++            }
++        }
++        true
++    }
++
++    // Fork patch (zed-loc): after a full rescan prunes entries, clean up the
++    // git/ignore state those pruned entries governed, mirroring the tail of
++    // `process_events` for fs-event deletions. Only runs when there is
++    // evidence of such a deletion: a `.gitignore` (or repo-exclude) entry
++    // flagged `needs_update` by `remove_path_from_snapshot` when its entry
++    // was pruned, or an in-worktree repository whose `.git` path `metadata`
++    // confirms is gone. (`.git` entries are normally excluded from the
++    // snapshot by the default `file_scan_exclusions`, so their absence from
++    // the snapshot is not evidence of deletion; the metadata check is, and
++    // it is the same confirmation upstream's reap pass requires.) Ordinary
++    // rescans are unchanged apart from one `metadata` call per in-worktree
++    // repository.
++    async fn reconcile_git_state_after_rescan(&self) {
++        let (needs_ignore_update, repo_candidates) = {
++            let state = self.state.lock().await;
++            let snapshot = &state.snapshot;
++            let needs_ignore_update = snapshot
++                .ignores_by_parent_abs_path
++                .values()
++                .any(|(_, needs_update)| *needs_update)
++                || snapshot
++                    .repo_exclude_by_work_dir_abs_path
++                    .values()
++                    .any(|(_, needs_update)| *needs_update);
++            let mut repo_candidates = Vec::new();
++            if self.track_git_repositories {
++                for (work_directory_id, repo) in snapshot.git_repositories.iter() {
++                    // Only repositories whose `.git` lives inside this
++                    // worktree can have been deleted from under the rescan;
++                    // an ancestor repository outside the root is left alone.
++                    if repo
++                        .dot_git_abs_path
++                        .starts_with(snapshot.abs_path.as_path())
++                    {
++                        repo_candidates.push((
++                            *work_directory_id,
++                            repo.dot_git_abs_path.clone(),
++                            repo.common_dir_abs_path.clone(),
++                            repo.repository_dir_abs_path.clone(),
++                        ));
++                    }
++                }
++            }
++            (needs_ignore_update, repo_candidates)
++        };
++        let mut candidate_repos = Vec::new();
++        for candidate in repo_candidates {
++            if matches!(self.fs.metadata(candidate.1.as_ref()).await, Ok(None)) {
++                candidate_repos.push(candidate);
++            }
++        }
++        let needs_repo_reap = !candidate_repos.is_empty();
++        if !needs_ignore_update && !needs_repo_reap {
++            return;
++        }
++
++        let mut affected_repo_roots = Vec::new();
++        if needs_repo_reap {
++            // Passing no paths still runs `update_git_repositories`' reap
++            // pass over every repository: a repository is dropped (and its
++            // repo-exclude entry removed) only when its `.git` entry is
++            // absent from the snapshot *and* `metadata` confirms the `.git`
++            // path is gone, so transient errors preserve it.
++            affected_repo_roots = self.update_git_repositories(Vec::new()).await;
++
++            // Pruning preserved repository watches to avoid flapping on
++            // renames. Now that a candidate repository is confirmed gone,
++            // drop watches that no remaining repository still uses, like
++            // `unwatch_path(..., preserve_repository_watches = false)` on
++            // the fs-event deletion path.
++            let (remaining_ids, remaining_watch_paths) = {
++                let state = self.state.lock().await;
++                let ids = state
++                    .snapshot
++                    .git_repositories
++                    .iter()
++                    .map(|(id, _)| *id)
++                    .collect::<HashSet<_>>();
++                let paths = state
++                    .snapshot
++                    .git_repositories
++                    .values()
++                    .flat_map(|repo| {
++                        [
++                            repo.dot_git_abs_path.clone(),
++                            repo.common_dir_abs_path.clone(),
++                            repo.repository_dir_abs_path.clone(),
++                        ]
++                    })
++                    .collect::<HashSet<_>>();
++                (ids, paths)
++            };
++            let mut removed_watch_paths = HashSet::default();
++            for (work_directory_id, dot_git, common_dir, repository_dir) in candidate_repos {
++                if !remaining_ids.contains(&work_directory_id) {
++                    removed_watch_paths.insert(dot_git);
++                    removed_watch_paths.insert(common_dir);
++                    removed_watch_paths.insert(repository_dir);
++                }
++            }
++            for watch_path in removed_watch_paths.difference(&remaining_watch_paths) {
++                self.watcher.remove(watch_path.as_ref()).log_err();
++            }
++        }
++
++        if !needs_ignore_update && affected_repo_roots.is_empty() {
++            return;
++        }
++        // `ignores_needing_update` drops stale `ignores_by_parent_abs_path`
++        // entries whose `.gitignore` entry was pruned and reports their
++        // parents (plus any repo-exclude updates); repositories reaped above
++        // contribute their work-directory roots, exactly as in
++        // `process_events`, so ignore flags are recomputed under the new
++        // ignore stacks. This can also enqueue scans for directories that
++        // became un-ignored, which the trailing `scan_dirs` loads.
++        let mut ignores_to_update = self.ignores_needing_update().await;
++        ignores_to_update.extend(affected_repo_roots);
++        if ignores_to_update.is_empty() {
++            return;
++        }
++        let ignores_to_update = self.order_ignores(ignores_to_update).await;
++        let (scan_job_tx, scan_job_rx) = async_channel::unbounded();
++        let snapshot = self.state.lock().await.snapshot.clone();
++        self.update_ignore_statuses_for_paths(scan_job_tx, snapshot, ignores_to_update)
++            .await;
++        self.scan_dirs(false, scan_job_rx).await;
++    }
++
      fn normalized_events_for_worktree(
          state: &BackgroundScannerState,
          root_canonical_path: &SanitizedPath,
-@@ -5410,6 +5477,7 @@ impl BackgroundScanner {
+@@ -5410,6 +5667,7 @@ impl BackgroundScanner {
                                  entry,
                                  &scan_job_tx,
                                  self.fs.as_ref(),
@@ -228,7 +488,25 @@ index 25586bb..bcade2c 100644
                              )
                              .await;
                          state.paths_to_scan.insert(path.clone());
-@@ -5551,6 +5619,11 @@ impl BackgroundScanner {
+@@ -5454,7 +5712,16 @@ impl BackgroundScanner {
+                                 // the scan queue, so that user operations are prioritized.
+                                 request = self.next_scan_request().fuse() => {
+                                     let Ok(request) = request else { break };
+-                                    if !self.process_scan_request(request, true).await {
++                                    // Fork patch (zed-loc): a full rescan cannot be
++                                    // run as a nested scan from this worker (other
++                                    // workers are still scanning with the outer
++                                    // scan's jobs), so park it in shared state. The
++                                    // main loop drains it as a proper rescan once this
++                                    // scan finishes, instead of downgrading it to a
++                                    // plain refresh that loses pruning.
++                                    if request.recursive {
++                                        self.defer_rescan_request(request).await;
++                                    } else if !self.process_scan_request(request, true).await {
+                                         return;
+                                     }
+                                 }
+@@ -5551,6 +5818,11 @@ impl BackgroundScanner {
          let mut root_canonical_path = None;
          let mut new_entries: Vec<Entry> = Vec::new();
          let mut new_jobs: Vec<Option<ScanJob>> = Vec::new();
@@ -240,7 +518,7 @@ index 25586bb..bcade2c 100644
  
          // Watch before reading so a child created after enumeration still
          // produces an event.
-@@ -5597,21 +5670,22 @@ impl BackgroundScanner {
+@@ -5597,21 +5869,22 @@ impl BackgroundScanner {
              }
          }
  
@@ -274,7 +552,7 @@ index 25586bb..bcade2c 100644
  
          // Siblings sorted by name are in `RelPath` order, which leaves little
          // sorting for `populate_dir` to do while it holds the lock.
-@@ -5639,6 +5713,7 @@ impl BackgroundScanner {
+@@ -5639,6 +5912,7 @@ impl BackgroundScanner {
                  .to_str()
                  .and_then(|name| Some(job.path.join(RelPath::from_unix_str(name).ok()?)))
              else {
@@ -282,7 +560,7 @@ index 25586bb..bcade2c 100644
                  continue;
              };
              let child_path: Arc<RelPath> = child_path.into();
-@@ -5677,6 +5752,7 @@ impl BackgroundScanner {
+@@ -5677,6 +5951,7 @@ impl BackgroundScanner {
              // `job.path` was checked above, so only the child can match.
              if self.settings.file_scan_exclusions.is_match(&child_path) {
                  log::debug!("skipping excluded child entry {child_path:?}");
@@ -290,7 +568,7 @@ index 25586bb..bcade2c 100644
  
                  self.state
                      .lock()
-@@ -5691,9 +5767,13 @@ impl BackgroundScanner {
+@@ -5691,9 +5966,13 @@ impl BackgroundScanner {
  
              let child_metadata = match self.fs.metadata(&child_abs_path).await {
                  Ok(Some(metadata)) => metadata,
@@ -305,7 +583,7 @@ index 25586bb..bcade2c 100644
                      continue;
                  }
              };
-@@ -5713,6 +5793,7 @@ impl BackgroundScanner {
+@@ -5713,6 +5992,7 @@ impl BackgroundScanner {
                      Ok(path) => path,
                      Err(err) => {
                          log::error!("error reading target of symlink {child_abs_path:?}: {err:#}",);
@@ -313,7 +591,7 @@ index 25586bb..bcade2c 100644
                          continue;
                      }
                  };
-@@ -5725,6 +5806,7 @@ impl BackgroundScanner {
+@@ -5725,6 +6005,7 @@ impl BackgroundScanner {
                          Ok(path) => root_canonical_path.insert(path),
                          Err(err) => {
                              log::error!("error canonicalizing root {:?}: {:?}", root_abs_path, err);
@@ -321,7 +599,7 @@ index 25586bb..bcade2c 100644
                              continue;
                          }
                      },
-@@ -5771,6 +5853,7 @@ impl BackgroundScanner {
+@@ -5771,6 +6052,7 @@ impl BackgroundScanner {
                          },
                          ancestor_inodes,
                          scan_queue: job.scan_queue.clone(),
@@ -329,7 +607,7 @@ index 25586bb..bcade2c 100644
                      }));
                  }
              } else {
-@@ -5791,10 +5874,44 @@ impl BackgroundScanner {
+@@ -5791,10 +6073,44 @@ impl BackgroundScanner {
                  child_entry.is_hidden = true;
              }
  
@@ -374,7 +652,7 @@ index 25586bb..bcade2c 100644
          // Ids are only reused from removed entries and from children loaded
          // earlier. The initial scan has neither, so it skips the lookups.
          let may_reuse_entry_ids = !state.removed_entries.is_empty()
-@@ -5946,6 +6063,7 @@ impl BackgroundScanner {
+@@ -5946,6 +6262,7 @@ impl BackgroundScanner {
                                      &fs_entry,
                                      scan_queue_tx,
                                      self.fs.as_ref(),
@@ -382,7 +660,22 @@ index 25586bb..bcade2c 100644
                                  )
                                  .await;
                          } else {
-@@ -6270,6 +6388,7 @@ impl BackgroundScanner {
+@@ -6057,7 +6374,13 @@ impl BackgroundScanner {
+                                 // the queue of ignore statuses.
+                                 request = self.next_scan_request().fuse() => {
+                                     let Ok(request) = request else { break };
+-                                    if !self.process_scan_request(request, true).await {
++                                    // Fork patch (zed-loc): see `scan_dirs` workers.
++                                    // A full rescan arriving during an ignore-status
++                                    // update is deferred to the main loop rather than
++                                    // downgraded to a plain refresh.
++                                    if request.recursive {
++                                        self.defer_rescan_request(request).await;
++                                    } else if !self.process_scan_request(request, true).await {
+                                         return;
+                                     }
+                                 }
+@@ -6270,6 +6593,7 @@ impl BackgroundScanner {
                                  &entry,
                                  &job.scan_queue,
                                  self.fs.as_ref(),
@@ -390,7 +683,7 @@ index 25586bb..bcade2c 100644
                              )
                              .await;
                      }
-@@ -6544,6 +6663,10 @@ impl BackgroundScanner {
+@@ -6544,6 +6868,10 @@ impl BackgroundScanner {
      async fn next_scan_request(&self) -> Result<ScanRequest> {
          let mut request = self.scan_requests_rx.recv().await?;
          while let Ok(next_request) = self.scan_requests_rx.try_recv() {
@@ -401,7 +694,7 @@ index 25586bb..bcade2c 100644
              request.relative_paths.extend(next_request.relative_paths);
              request.done.extend(next_request.done);
          }
-@@ -6796,6 +6919,9 @@ struct ScanJob {
+@@ -6796,6 +7124,9 @@ struct ScanJob {
      scan_queue: Sender<ScanJob>,
      ancestor_inodes: TreeSet<u64>,
      is_external: bool,
@@ -411,7 +704,30 @@ index 25586bb..bcade2c 100644
  }
  
  struct UpdateIgnoreStatusJob {
-@@ -8090,6 +8216,7 @@ mod tests {
+@@ -7926,10 +8257,10 @@ fn push_normalized(rope: &mut Rope, text: &str, scratch: &mut String) {
+ mod tests {
+     use super::{
+         BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
+-        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
+-        Worktree, alternate_source_common_dir, discover_delta_source_common_dir,
+-        discover_root_repo_common_dir, is_dot_git, source_common_dir_after_failed_discovery,
+-        stream_utf8_into_rope, watch_delta_source_inputs,
++        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, ScanState,
++        UpdateIgnoreStatusJob, Worktree, alternate_source_common_dir,
++        discover_delta_source_common_dir, discover_root_repo_common_dir, is_dot_git,
++        source_common_dir_after_failed_discovery, stream_utf8_into_rope, watch_delta_source_inputs,
+     };
+     use collections::{HashMap, HashSet};
+     use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
+@@ -8060,6 +8391,7 @@ mod tests {
+                         removed_entries: RemovedEntries::default(),
+                         changed_paths: Vec::new(),
+                         scanning_enabled: true,
++                        pending_rescan_request: None,
+                     }),
+                     fs: fs.clone(),
+                     fs_case_sensitive: tree.fs_case_sensitive,
+@@ -8090,6 +8422,7 @@ mod tests {
                  .process_scan_request(
                      ScanRequest {
                          relative_paths: vec![rel_path(".gitignore").into_arc()],
@@ -419,7 +735,7 @@ index 25586bb..bcade2c 100644
                          done: SmallVec::new(),
                      },
                      true,
-@@ -8125,6 +8252,7 @@ mod tests {
+@@ -8125,6 +8458,7 @@ mod tests {
              scanner
                  .process_scan_request(
                      ScanRequest {
@@ -427,7 +743,7 @@ index 25586bb..bcade2c 100644
                          relative_paths: [
                              "gone.txt",
                              "renamed.txt",
-@@ -8205,6 +8333,325 @@ mod tests {
+@@ -8205,6 +8539,748 @@ mod tests {
          }
      }
  
@@ -483,6 +799,7 @@ index 25586bb..bcade2c 100644
 +                    removed_entries: RemovedEntries::default(),
 +                    changed_paths: Vec::new(),
 +                    scanning_enabled: true,
++                    pending_rescan_request: None,
 +                }),
 +                fs: fs.clone(),
 +                fs_case_sensitive: tree.fs_case_sensitive,
@@ -685,6 +1002,7 @@ index 25586bb..bcade2c 100644
 +                    removed_entries: RemovedEntries::default(),
 +                    changed_paths: Vec::new(),
 +                    scanning_enabled: true,
++                    pending_rescan_request: None,
 +                }),
 +                fs: fs.clone(),
 +                fs_case_sensitive: tree.fs_case_sensitive,
@@ -750,57 +1068,427 @@ index 25586bb..bcade2c 100644
 +        );
 +    }
 +
++    // Fork patch (zed-loc): like `scanner_for_ignore_update`, but keeps the
++    // scan-request sender alive and returns it. `scan_dirs` and
++    // `update_ignore_statuses_for_paths` workers stop as soon as the request
++    // channel closes, which would leave their jobs unrun.
++    async fn scanner_for_rescan(
++        fs: Arc<FakeFs>,
++        cx: &mut TestAppContext,
++    ) -> (
++        BackgroundScanner,
++        async_channel::Sender<ScanRequest>,
++        mpsc::UnboundedReceiver<ScanState>,
++    ) {
++        let tree = Worktree::local(
++            Path::new(path!("/root")),
++            true,
++            fs.clone(),
++            Arc::default(),
++            true,
++            WorktreeId::from_proto(0),
++            &mut cx.to_async(),
++        )
++        .await
++        .unwrap();
++        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
++            .await;
++        let (status_updates_tx, status_updates_rx) = mpsc::unbounded();
++        let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
++        let scanner = tree.update(cx, |tree, cx| {
++            let tree = tree.as_local_mut().unwrap();
++            tree._background_scanner_tasks.clear();
++            BackgroundScanner {
++                state: async_lock::Mutex::new(BackgroundScannerState {
++                    snapshot: tree.snapshot.clone(),
++                    prev_snapshot: tree.snapshot.snapshot.clone(),
++                    symlink_paths_by_target: HashMap::default(),
++                    scanned_dirs: HashSet::default(),
++                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
++                    path_prefixes_to_scan: HashSet::default(),
++                    paths_to_scan: HashSet::default(),
++                    removed_entries: RemovedEntries::default(),
++                    changed_paths: Vec::new(),
++                    scanning_enabled: true,
++                    pending_rescan_request: None,
++                }),
++                fs,
++                fs_case_sensitive: tree.fs_case_sensitive,
++                status_updates_tx,
++                executor: cx.background_executor().clone(),
++                scan_requests_rx,
++                path_prefixes_to_scan_rx: async_channel::unbounded().1,
++                next_entry_id: tree.next_entry_id.clone(),
++                phase: BackgroundScannerPhase::Events,
++                watcher: Arc::new(NullWatcher),
++                settings: tree.settings.clone(),
++                share_private_files: tree.share_private_files,
++                track_git_repositories: true,
++                is_single_file: false,
++                defer_watch: false,
++            }
++        });
++        (scanner, scan_requests_tx, status_updates_rx)
++    }
++
++    #[gpui::test]
++    async fn test_rescan_request_during_scan_is_deferred_not_downgraded(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({ "keep.txt": "keep", "gone.txt": "gone" }),
++        )
++        .await;
++        let (scanner, scan_requests_tx, _status_updates_rx) =
++            scanner_for_rescan(fs.clone(), cx).await;
++
++        fs.remove_file(Path::new(path!("/root/gone.txt")), RemoveOptions::default())
++            .await
++            .unwrap();
++
++        // A normal (non-pruning) root scan, as run for fs events or the
++        // initial scan.
++        let (scan_job_tx, scan_job_rx) = async_channel::unbounded();
++        {
++            let root_abs_path = scanner.state.lock().await.snapshot.abs_path.clone();
++            let state = scanner.state.lock().await;
++            let root_entry = state.snapshot.root_entry().unwrap().clone();
++            state
++                .enqueue_scan_dir(
++                    root_abs_path.as_path().into(),
++                    &root_entry,
++                    &scan_job_tx,
++                    fs.as_ref(),
++                    false,
++                )
++                .await;
++        }
++        drop(scan_job_tx);
++
++        // A full rescan arrives while that scan is running. The scan
++        // workers consume it, but must not downgrade it to a plain refresh.
++        let (done_tx, _done_rx) = postage::barrier::channel();
++        scan_requests_tx
++            .try_send(ScanRequest {
++                relative_paths: vec![rel_path("").into_arc()],
++                recursive: true,
++                done: smallvec::smallvec![done_tx],
++            })
++            .unwrap();
++
++        scanner.scan_dirs(false, scan_job_rx).await;
++
++        {
++            let state = scanner.state.lock().await;
++            assert!(
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("gone.txt"))
++                    .is_some(),
++                "the outer non-pruning scan leaves the deleted entry in place",
++            );
++            let pending = state.pending_rescan_request.as_ref().unwrap();
++            assert!(pending.recursive);
++            assert_eq!(
++                pending.done.len(),
++                1,
++                "the deferred rescan keeps its completion barrier",
++            );
++        }
++
++        // Draining the deferred request (as the scanner main loop does)
++        // runs it as a proper pruning rescan.
++        assert!(scanner.process_pending_rescan_requests().await);
++        {
++            let state = scanner.state.lock().await;
++            assert!(state.pending_rescan_request.is_none());
++            assert!(
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("gone.txt"))
++                    .is_none()
++            );
++            assert!(
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("keep.txt"))
++                    .is_some()
++            );
++            state.snapshot.check_invariants(false);
++        }
++
++        // The same request is not handled again: no pending request, no
++        // further scan.
++        let scan_id = scanner.state.lock().await.snapshot.scan_id;
++        assert!(scanner.process_pending_rescan_requests().await);
++        assert_eq!(scanner.state.lock().await.snapshot.scan_id, scan_id);
++    }
++
++    #[gpui::test]
++    async fn test_rescan_request_during_ignore_update_is_deferred(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({ "keep.txt": "keep", "gone.txt": "gone" }),
++        )
++        .await;
++        let (scanner, scan_requests_tx, _status_updates_rx) =
++            scanner_for_rescan(fs.clone(), cx).await;
++
++        fs.remove_file(Path::new(path!("/root/gone.txt")), RemoveOptions::default())
++            .await
++            .unwrap();
++        scan_requests_tx
++            .try_send(ScanRequest {
++                relative_paths: vec![rel_path("").into_arc()],
++                recursive: true,
++                done: SmallVec::new(),
++            })
++            .unwrap();
++
++        // The ignore-status workers consume queued requests the same way
++        // the scan workers do; a rescan there must also be deferred rather
++        // than handled as a plain (non-pruning) refresh.
++        let (scan_job_tx, _scan_job_rx) = async_channel::unbounded();
++        let snapshot = scanner.state.lock().await.snapshot.clone();
++        scanner
++            .update_ignore_statuses_for_paths(scan_job_tx, snapshot, Vec::new())
++            .await;
++
++        {
++            let state = scanner.state.lock().await;
++            assert!(state.pending_rescan_request.is_some());
++            assert!(
++                state
++                    .snapshot
++                    .entry_for_path(rel_path("gone.txt"))
++                    .is_some()
++            );
++        }
++
++        assert!(scanner.process_pending_rescan_requests().await);
++        let state = scanner.state.lock().await;
++        assert!(state.pending_rescan_request.is_none());
++        assert!(
++            state
++                .snapshot
++                .entry_for_path(rel_path("gone.txt"))
++                .is_none()
++        );
++        assert!(
++            state
++                .snapshot
++                .entry_for_path(rel_path("keep.txt"))
++                .is_some()
++        );
++        state.snapshot.check_invariants(false);
++    }
++
++    #[gpui::test]
++    async fn test_rescan_deleted_gitignore_unignores_files(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({
++                ".gitignore": "*.log\nignored_dir/\n",
++                "a.log": "log",
++                "b.txt": "text",
++                "directory": {
++                    ".gitignore": "*.tmp\n",
++                    "c.tmp": "tmp",
++                    "d.txt": "text",
++                },
++                "ignored_dir": {
++                    "inner.txt": "inner",
++                    "inner.log": "inner log",
++                },
++            }),
++        )
++        .await;
++        let (scanner, _scan_requests_tx, _status_updates_rx) =
++            scanner_for_rescan(fs.clone(), cx).await;
++
++        {
++            let snapshot = scanner.state.lock().await.snapshot.clone();
++            assert!(
++                snapshot
++                    .entry_for_path(rel_path("a.log"))
++                    .unwrap()
++                    .is_ignored
++            );
++            assert!(
++                snapshot
++                    .entry_for_path(rel_path("directory/c.tmp"))
++                    .unwrap()
++                    .is_ignored
++            );
++            let ignored_dir = snapshot.entry_for_path(rel_path("ignored_dir")).unwrap();
++            assert!(ignored_dir.is_ignored && ignored_dir.kind.is_unloaded());
++            assert!(
++                snapshot
++                    .entry_for_path(rel_path("ignored_dir/inner.txt"))
++                    .is_none(),
++                "contents of an ignored directory are not scanned",
++            );
++        }
++
++        fs.remove_file(
++            Path::new(path!("/root/.gitignore")),
++            RemoveOptions::default(),
++        )
++        .await
++        .unwrap();
++        fs.remove_file(
++            Path::new(path!("/root/directory/.gitignore")),
++            RemoveOptions::default(),
++        )
++        .await
++        .unwrap();
++
++        assert!(
++            scanner
++                .process_rescan_request(ScanRequest {
++                    relative_paths: Vec::new(),
++                    recursive: true,
++                    done: SmallVec::new(),
++                })
++                .await
++        );
++
++        let snapshot = scanner.state.lock().await.snapshot.clone();
++        assert_eq!(
++            snapshot.paths().collect::<Vec<_>>(),
++            [
++                "a.log",
++                "b.txt",
++                "directory",
++                "directory/c.tmp",
++                "directory/d.txt",
++                "ignored_dir",
++                "ignored_dir/inner.log",
++                "ignored_dir/inner.txt",
++            ]
++            .map(rel_path),
++        );
++        for path in [
++            "a.log",
++            "directory/c.tmp",
++            "ignored_dir",
++            "ignored_dir/inner.txt",
++        ] {
++            assert!(
++                !snapshot.entry_for_path(rel_path(path)).unwrap().is_ignored,
++                "{path} is no longer ignored after its .gitignore was deleted",
++            );
++        }
++        assert!(
++            !snapshot
++                .entry_for_path(rel_path("ignored_dir"))
++                .unwrap()
++                .kind
++                .is_unloaded(),
++            "the previously ignored directory is scanned once un-ignored",
++        );
++        for parent in ["/root", "/root/directory"] {
++            assert!(
++                !snapshot
++                    .ignores_by_parent_abs_path
++                    .keys()
++                    .any(|key| key.as_ref() == Path::new(parent)),
++                "stale ignore state for {parent} is dropped",
++            );
++        }
++        snapshot.check_invariants(false);
++    }
++
++    #[gpui::test]
++    async fn test_rescan_deleted_dot_git_removes_repository(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++        });
++        let fs = FakeFs::new(cx.background_executor.clone());
++        fs.insert_tree(
++            path!("/root"),
++            json!({
++                ".git": { "HEAD": "ref: refs/heads/main\n" },
++                "file.txt": "content",
++                "sub": {
++                    ".git": { "HEAD": "ref: refs/heads/main\n" },
++                    "subfile.txt": "sub content",
++                },
++            }),
++        )
++        .await;
++        let (scanner, _scan_requests_tx, _status_updates_rx) =
++            scanner_for_rescan(fs.clone(), cx).await;
++
++        {
++            let snapshot = scanner.state.lock().await.snapshot.clone();
++            assert_eq!(snapshot.git_repositories.iter().count(), 2);
++            // With the default `file_scan_exclusions` (`**/.git`), `.git`
++            // directories are registered as repositories when encountered
++            // during the scan but never inserted as snapshot entries.
++            assert_eq!(
++                snapshot.paths().collect::<Vec<_>>(),
++                ["file.txt", "sub", "sub/subfile.txt"].map(rel_path),
++            );
++        }
++
++        fs.remove_dir(
++            Path::new(path!("/root/.git")),
++            RemoveOptions {
++                recursive: true,
++                ..RemoveOptions::default()
++            },
++        )
++        .await
++        .unwrap();
++        fs.remove_dir(
++            Path::new(path!("/root/sub/.git")),
++            RemoveOptions {
++                recursive: true,
++                ..RemoveOptions::default()
++            },
++        )
++        .await
++        .unwrap();
++
++        assert!(
++            scanner
++                .process_rescan_request(ScanRequest {
++                    relative_paths: Vec::new(),
++                    recursive: true,
++                    done: SmallVec::new(),
++                })
++                .await
++        );
++
++        let snapshot = scanner.state.lock().await.snapshot.clone();
++        assert_eq!(
++            snapshot.paths().collect::<Vec<_>>(),
++            ["file.txt", "sub", "sub/subfile.txt"].map(rel_path),
++        );
++        assert_eq!(
++            snapshot.git_repositories.iter().count(),
++            0,
++            "repositories whose .git was deleted are removed by the rescan",
++        );
++        snapshot.check_invariants(false);
++    }
++
      #[gpui::test]
      async fn test_is_dot_git(cx: &mut TestAppContext) {
          let fs = FakeFs::new(cx.background_executor.clone());
-diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index 9b86cc5..ddcef04 100644
---- a/crates/workspace/src/workspace.rs
-+++ b/crates/workspace/src/workspace.rs
-@@ -1692,6 +1692,7 @@ pub struct Workspace {
-     app_state: Arc<AppState>,
-     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
-     _subscriptions: Vec<Subscription>,
-+    last_auto_rescan: Option<std::time::Instant>,
-     _apply_leader_updates: Task<Result<()>>,
-     _observe_current_user: Task<Result<()>>,
-     _schedule_serialize_workspace: Option<Task<()>>,
-@@ -2196,6 +2197,7 @@ impl Workspace {
-             _schedule_serialize_ssh_paths: None,
-             leader_updates_tx,
-             _subscriptions: subscriptions,
-+            last_auto_rescan: None,
-             pane_history_timestamp,
-             workspace_actions: Default::default(),
-             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
-@@ -7744,6 +7746,30 @@ impl Workspace {
-                 cx.background_spawn(async move { db.update_timestamp(database_id).await })
-                     .detach();
-             }
-+
-+            // Fork patch (zed-loc): when the window gains focus, fully
-+            // rescan local worktrees so that server-side changes become
-+            // visible without a restart on mounts that deliver no fs
-+            // events (rclone). Throttled to once every 10 seconds.
-+            let now = std::time::Instant::now();
-+            let due = self
-+                .last_auto_rescan
-+                .map_or(true, |last| now.duration_since(last).as_secs() >= 10);
-+            if due {
-+                self.last_auto_rescan = Some(now);
-+                let worktrees = self
-+                    .project
-+                    .read(cx)
-+                    .visible_worktrees(cx)
-+                    .collect::<Vec<_>>();
-+                for worktree in worktrees {
-+                    worktree.update(cx, |worktree, _cx| {
-+                        if let Some(local) = worktree.as_local() {
-+                            local.rescan_all_entries();
-+                        }
-+                    });
-+                }
-+            }
-         } else {
-             // When window is deactivated, flush any deferred saves since focus has left the window
-             self.flush_deferred_saves(window, cx);

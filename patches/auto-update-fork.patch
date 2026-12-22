@@ -1,0 +1,599 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b7fbdc6303..0219e4f989 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1408,6 +1408,7 @@ dependencies = [
+  "gpui",
+  "http_client",
+  "log",
++ "minisign",
+  "parking_lot",
+  "paths",
+  "release_channel",
+@@ -4405,6 +4406,12 @@ dependencies = [
+  "syn 3.0.3",
+ ]
+ 
++[[package]]
++name = "ct-codecs"
++version = "1.1.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8fd9f3db6f2cfef61c10613071955154ffdc9e515daebff26de4b54e35038fdd"
++
+ [[package]]
+ name = "ctor"
+ version = "1.0.12"
+@@ -11480,6 +11487,19 @@ dependencies = [
+  "zed_actions",
+ ]
+ 
++[[package]]
++name = "minisign"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "71ba2fcd5f16feb2204d1cc9c585d5fcff5adbd02101ce6dc94e27d2fa2a51d3"
++dependencies = [
++ "ct-codecs",
++ "getrandom 0.4.1",
++ "rpassword",
++ "scrypt",
++ "sha2 0.11.1",
++]
++
+ [[package]]
+ name = "miniz_oxide"
+ version = "0.8.9"
+@@ -15965,9 +15985,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rpassword"
+-version = "7.5.2"
++version = "7.5.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5ac5b223d9738ef56e0b98305410be40fa0941bf6036c56f1506751e43552d64"
++checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+ dependencies = [
+  "libc",
+  "rtoolbox",
+@@ -16294,6 +16314,16 @@ version = "5.6.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "bd85992a680de788217d9c70b74aa7685b108cf1aba02f728fb27f1b27199ad1"
+ 
++[[package]]
++name = "salsa20"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
++dependencies = [
++ "cfg-if",
++ "cipher",
++]
++
+ [[package]]
+ name = "same-file"
+ version = "1.0.6"
+@@ -16461,6 +16491,18 @@ dependencies = [
+  "syn 2.0.117",
+ ]
+ 
++[[package]]
++name = "scrypt"
++version = "0.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d87af57419b594aa23fa95f09f0e06d80d84ba01c26148c43844cad6ff4485f0"
++dependencies = [
++ "cfg-if",
++ "pbkdf2",
++ "salsa20",
++ "sha2 0.11.1",
++]
++
+ [[package]]
+ name = "sdd"
+ version = "4.8.11"
+diff --git a/Cargo.toml b/Cargo.toml
+index 93ac3200ca..09947b4258 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -663,6 +663,7 @@ mdbook = { version = "=0.4.40", default-features = false, features = ["search"]
+ merman = { version = "=0.12.2", default-features = false }
+ mime = "0.3.17"
+ minidumper = "0.11"
++minisign = "=0.11.0"
+ moka = { version = "0.12.10", features = ["sync"] }
+ nanoid = "0.4"
+ nbformat = "3.0.0"
+diff --git a/crates/auto_update/Cargo.toml b/crates/auto_update/Cargo.toml
+index eeeb37f8db..d74eb87938 100644
+--- a/crates/auto_update/Cargo.toml
++++ b/crates/auto_update/Cargo.toml
+@@ -20,6 +20,7 @@ futures-lite.workspace = true
+ gpui.workspace = true
+ http_client.workspace = true
+ log.workspace = true
++minisign.workspace = true
+ paths.workspace = true
+ release_channel.workspace = true
+ semver.workspace = true
+@@ -38,6 +39,7 @@ which.workspace = true
+ [dev-dependencies]
+ ctor.workspace = true
+ clock= { workspace = true, "features" = ["test-support"] }
++db = { workspace = true, features = ["test-support"] }
+ futures.workspace = true
+ gpui = { workspace = true, "features" = ["test-support"] }
+ parking_lot.workspace = true
+diff --git a/crates/auto_update/src/auto_update.rs b/crates/auto_update/src/auto_update.rs
+index d3825d3f0f..69cab48078 100644
+--- a/crates/auto_update/src/auto_update.rs
++++ b/crates/auto_update/src/auto_update.rs
+@@ -6,7 +6,7 @@ use gpui::{
+     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Global,
+     Task, TaskExt, Window, actions,
+ };
+-use http_client::{HttpClient, HttpClientWithUrl};
++use http_client::{HttpClient, HttpClientWithUrl, HttpRequestExt, Request};
+ use paths::remote_servers_dir;
+ use release_channel::{AppCommitSha, ReleaseChannel};
+ use semver::Version;
+@@ -48,6 +48,10 @@ impl std::error::Error for MissingDependencyError {}
+ const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+ const NIGHTLY_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
+ const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
++const FORK_RELEASE_URL: &str = "https://api.github.com/repos/TobuHituzi/zed-loc/releases/latest";
++const FORK_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
++// Public half of ~/projects/zed-signing/zed-update.{pub,key} on sheeepubuntu.
++const FORK_PUBLIC_KEY: &str = "RWSC4CFTnjDrwY24wUvcH4IN8D1S5BuVfki5eTh2/iWC46VgXJs9xtWU";
+ 
+ #[cfg(target_os = "linux")]
+ fn linux_rsync_install_hint() -> &'static str {
+@@ -192,6 +196,140 @@ pub struct AutoUpdater {
+ pub struct ReleaseAsset {
+     pub version: String,
+     pub url: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub signature_url: Option<String>,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
++struct ForkVersion([u32; 4]);
++
++impl std::str::FromStr for ForkVersion {
++    type Err = anyhow::Error;
++
++    fn from_str(input: &str) -> Result<Self> {
++        let version = input
++            .strip_prefix('v')
++            .or_else(|| input.strip_prefix('V'))
++            .unwrap_or(input);
++        let mut numbers = [0u32; 4];
++        let mut count = 0;
++        for part in version.split('.') {
++            anyhow::ensure!(
++                count < 4,
++                "fork version must have 3 or 4 numeric parts: {input:?}"
++            );
++            anyhow::ensure!(
++                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()),
++                "invalid fork version: {input:?}"
++            );
++            numbers[count] = part
++                .parse::<u32>()
++                .with_context(|| format!("invalid fork version: {input:?}"))?;
++            count += 1;
++        }
++        anyhow::ensure!(
++            count == 3 || count == 4,
++            "fork version must have 3 or 4 numeric parts: {input:?}"
++        );
++        Ok(Self(numbers))
++    }
++}
++
++impl ForkVersion {
++    fn to_semver(self) -> Version {
++        let [major, minor, patch, build] = self.0;
++        let mut version = Version::new(major.into(), minor.into(), patch.into());
++        if build != 0 {
++            version.build = semver::BuildMetadata::new(&format!("fork.{build}"))
++                .expect("fork build number is valid semver build metadata");
++        }
++        version
++    }
++}
++
++fn current_fork_version() -> Result<ForkVersion> {
++    let version = option_env!("ZED_FORK_VERSION").unwrap_or("0.0.0.0");
++    version
++        .parse()
++        .with_context(|| format!("invalid ZED_FORK_VERSION: {version:?}"))
++}
++
++#[derive(Deserialize, Debug)]
++struct ForkGithubRelease {
++    tag_name: String,
++    assets: Vec<ForkGithubReleaseAsset>,
++}
++
++#[derive(Deserialize, Debug)]
++struct ForkGithubReleaseAsset {
++    name: String,
++    browser_download_url: String,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct ForkRelease {
++    version: ForkVersion,
++    version_string: String,
++    installer_url: String,
++    signature_url: String,
++}
++
++fn parse_fork_release(body: &[u8]) -> Result<ForkRelease> {
++    let release: ForkGithubRelease =
++        serde_json::from_slice(body).context("error deserializing fork release")?;
++    let tag = release.tag_name.trim();
++    let version_string = tag
++        .strip_prefix('v')
++        .or_else(|| tag.strip_prefix('V'))
++        .unwrap_or(tag);
++    let version: ForkVersion = tag
++        .parse()
++        .with_context(|| format!("invalid fork release tag {:?}", release.tag_name))?;
++    let installer_name = format!("ZedSetup-{version_string}.exe");
++    let signature_name = format!("{installer_name}.minisig");
++    let installer = release
++        .assets
++        .iter()
++        .find(|asset| asset.name == installer_name)
++        .with_context(|| {
++            format!(
++                "fork release {} is missing installer asset {installer_name}",
++                release.tag_name
++            )
++        })?;
++    let signature = release
++        .assets
++        .iter()
++        .find(|asset| asset.name == signature_name)
++        .with_context(|| {
++            format!(
++                "fork release {} is missing signature asset {signature_name}",
++                release.tag_name
++            )
++        })?;
++    Ok(ForkRelease {
++        version,
++        version_string: version_string.to_string(),
++        installer_url: installer.browser_download_url.clone(),
++        signature_url: signature.browser_download_url.clone(),
++    })
++}
++
++fn verify_minisign_signature(installer: &[u8], signature: &str) -> Result<()> {
++    let public_key = minisign::PublicKey::from_base64(FORK_PUBLIC_KEY)
++        .context("invalid embedded fork signing public key")?;
++    let signature_box = minisign::SignatureBox::from_string(signature)
++        .context("invalid minisign signature for update installer")?;
++    minisign::verify(
++        &public_key,
++        &signature_box,
++        std::io::Cursor::new(installer),
++        true,
++        false,
++        false,
++    )
++    .context("failed to verify minisign signature for update installer")?;
++    Ok(())
+ }
+ 
+ struct MacOsUnmounter<'a> {
+@@ -682,6 +820,10 @@ impl AutoUpdater {
+         arch: &str,
+         cx: &mut AsyncApp,
+     ) -> Result<ReleaseAsset> {
++        if asset == "zed" {
++            return Self::get_fork_release_asset(this, cx).await;
++        }
++
+         let client = this.read_with(cx, |this, _| this.client.clone());
+ 
+         let (system_id, metrics_id, is_staff) = if client.telemetry().metrics_enabled() {
+@@ -736,6 +878,39 @@ impl AutoUpdater {
+         })
+     }
+ 
++    async fn get_fork_release_asset(
++        this: &Entity<Self>,
++        cx: &mut AsyncApp,
++    ) -> Result<ReleaseAsset> {
++        let http_client = this.read_with(cx, |this, _| this.client.http_client());
++        let request = Request::get(FORK_RELEASE_URL)
++            .follow_redirects(http_client::RedirectPolicy::FollowAll)
++            .timeout(FORK_RELEASE_TIMEOUT)
++            .header(http_client::http::header::USER_AGENT, "zed-loc-auto-update")
++            .body(Default::default())?;
++        let mut response = http_client
++            .send(request)
++            .await
++            .context("failed to fetch fork release")?;
++        let mut body = Vec::new();
++        response.body_mut().read_to_end(&mut body).await?;
++        anyhow::ensure!(
++            response.status().is_success(),
++            "failed to fetch fork release: {:?}",
++            response.status(),
++        );
++        let release = parse_fork_release(&body)?;
++        log::info!(
++            "Auto Update: fork release {:?} found",
++            release.version_string
++        );
++        Ok(ReleaseAsset {
++            version: release.version_string,
++            url: release.installer_url,
++            signature_url: Some(release.signature_url),
++        })
++    }
++
+     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
+         let (client, installed_version, previous_status, release_channel) =
+             this.read_with(cx, |this, cx| {
+@@ -758,14 +933,26 @@ impl AutoUpdater {
+         let fetched_release_data =
+             Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
+         let fetched_version = fetched_release_data.clone().version;
+-        let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
+-        let newer_version = Self::check_if_fetched_version_is_newer(
+-            release_channel,
+-            app_commit_sha,
+-            installed_version,
+-            fetched_version,
+-            previous_status.clone(),
+-        )?;
++        let newer_version = if fetched_release_data.signature_url.is_some() {
++            let latest_version: ForkVersion = fetched_version.parse()?;
++            let current_version = current_fork_version()?;
++            let already_updated = matches!(
++                &previous_status,
++                AutoUpdateStatus::Updated { version } if *version == latest_version.to_semver()
++            );
++            (latest_version > current_version && !already_updated)
++                .then(|| latest_version.to_semver())
++        } else {
++            let app_commit_sha =
++                Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
++            Self::check_if_fetched_version_is_newer(
++                release_channel,
++                app_commit_sha,
++                installed_version,
++                fetched_version,
++                previous_status.clone(),
++            )?
++        };
+ 
+         let Some(newer_version) = newer_version else {
+             this.update(cx, |this, cx| {
+@@ -797,10 +984,11 @@ impl AutoUpdater {
+         let target_path = Self::target_path(&installer_dir).await?;
+         let progress_entity = this.clone();
+         let mut progress_cx = cx.clone();
++        let signature_url = fetched_release_data.signature_url.clone();
+         download_release(
+             &target_path,
+             fetched_release_data,
+-            client,
++            client.clone(),
+             move |progress| {
+                 progress_entity.update(&mut progress_cx, |this, cx| {
+                     if let AutoUpdateStatus::Downloading {
+@@ -817,6 +1005,18 @@ impl AutoUpdater {
+         .await
+         .with_context(|| format!("Failed to download update to {}", target_path.display()))?;
+ 
++        if let Some(signature_url) = signature_url {
++            let installer_path = target_path.clone();
++            let client = client.clone();
++            cx.background_spawn(async move {
++                download_and_verify_installer_signature(&installer_path, &signature_url, client)
++                    .await
++            })
++            .await
++            .context("Failed to verify downloaded update")?;
++            log::info!("Auto Update: minisign signature verified");
++        }
++
+         this.update(cx, |this, cx| {
+             this.status = AutoUpdateStatus::Installing {
+                 version: newer_version.clone(),
+@@ -1072,6 +1272,29 @@ async fn cleanup_remote_server_cache(
+     Ok(())
+ }
+ 
++async fn download_and_verify_installer_signature(
++    installer_path: &Path,
++    signature_url: &str,
++    client: Arc<HttpClientWithUrl>,
++) -> Result<()> {
++    let mut response = client
++        .get(signature_url, Default::default(), true)
++        .await
++        .context("failed to download update signature")?;
++    anyhow::ensure!(
++        response.status().is_success(),
++        "failed to download update signature: {:?}",
++        response.status()
++    );
++    let mut signature = Vec::new();
++    response.body_mut().read_to_end(&mut signature).await?;
++    let signature = String::from_utf8(signature).context("update signature is not valid UTF-8")?;
++    let installer = fs::read(installer_path)
++        .await
++        .with_context(|| format!("failed to read downloaded installer {installer_path:?}"))?;
++    verify_minisign_signature(&installer, &signature)
++}
++
+ async fn download_release(
+     target_path: &Path,
+     release: ReleaseAsset,
+@@ -1382,6 +1605,9 @@ mod tests {
+     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
+     impl Global for InstallOverride {}
+ 
++    const TEST_INSTALLER_BODY: &str = "<fake-zed-update>";
++    const TEST_INSTALLER_SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRUSC4CFTnjDrwZf+e6sfTYLJVb9XXdaOzqtCwI81oWosZ/EZ3JHaHwyARv/KKgc7aBpZsQxXATBpBt5XDh8qGQo1QlGhA46UMAI=\ntrusted comment: timestamp:1797904096\tfile:zed-update-test.bin\thashed\nz03uZks1QwdOVt8ZKFTjpQKqOKa5t3zqOYsTjPhwZNc2lNQ2/CeR0aeKGcYuoNDAcHtnNOZDoDv/ER5hybTUAg==\n";
++
+     #[gpui::test]
+     fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
+         cx.update(|cx| {
+@@ -1418,21 +1644,29 @@ mod tests {
+                 let release_available = release_available.load(atomic::Ordering::Relaxed);
+                 let dmg_rx = dmg_rx.clone();
+                 async move {
+-                if req.uri().path() == "/releases/stable/latest/asset" {
+-                    if release_available {
+-                        return Ok(Response::builder().status(200).body(
+-                            r#"{"version":"0.100.1","url":"https://test.example/new-download"}"#.into()
+-                        ).unwrap());
++                if req.uri().path() == "/repos/TobuHituzi/zed-loc/releases/latest" {
++                    let body = if release_available {
++                        r#"{"tag_name":"v0.100.1","assets":[
++                            {"name":"ZedSetup-0.100.1.exe","browser_download_url":"https://test.example/new-download"},
++                            {"name":"ZedSetup-0.100.1.exe.minisig","browser_download_url":"https://test.example/new-download.minisig"}
++                        ]}"#
+                     } else {
+-                        return Ok(Response::builder().status(200).body(
+-                            r#"{"version":"0.100.0","url":"https://test.example/old-download"}"#.into()
+-                        ).unwrap());
+-                    }
++                        r#"{"tag_name":"v0.0.0.0","assets":[
++                            {"name":"ZedSetup-0.0.0.0.exe","browser_download_url":"https://test.example/old-download"},
++                            {"name":"ZedSetup-0.0.0.0.exe.minisig","browser_download_url":"https://test.example/old-download.minisig"}
++                        ]}"#
++                    };
++                    return Ok(Response::builder().status(200).body(body.into()).unwrap());
+                 } else if req.uri().path() == "/new-download" {
+                     return Ok(Response::builder().status(200).body({
+                         let dmg_rx = dmg_rx.lock().take().unwrap();
+                         dmg_rx.await.unwrap().into()
+                     }).unwrap());
++                } else if req.uri().path() == "/new-download.minisig" {
++                    return Ok(Response::builder()
++                        .status(200)
++                        .body(TEST_INSTALLER_SIGNATURE.into())
++                        .unwrap());
+                 }
+                 Ok(Response::builder().status(404).body("".into()).unwrap())
+                 }
+@@ -1535,6 +1769,7 @@ mod tests {
+         let release = ReleaseAsset {
+             version: "1.0.0".to_string(),
+             url: "https://test.example/download".to_string(),
++            signature_url: None,
+         };
+ 
+         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
+@@ -1595,6 +1830,7 @@ mod tests {
+         let release = ReleaseAsset {
+             version: "1.0.0".to_string(),
+             url: "https://test.example/download".to_string(),
++            signature_url: None,
+         };
+ 
+         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
+@@ -1883,4 +2119,81 @@ mod tests {
+             Some(fetched_version.parse().unwrap())
+         );
+     }
++
++    #[test]
++    fn test_fork_version_parse_compare_and_convert() {
++        let three: ForkVersion = "v1.33.0".parse().unwrap();
++        let four: ForkVersion = "1.33.0.1".parse().unwrap();
++        assert_eq!(three, ForkVersion([1, 33, 0, 0]));
++        assert_eq!(four, ForkVersion([1, 33, 0, 1]));
++        assert!(four > three);
++        assert_eq!(three.to_semver(), Version::new(1, 33, 0));
++        assert_eq!(four.to_semver().to_string(), "1.33.0+fork.1");
++        assert!("V1.33.0.2".parse::<ForkVersion>().unwrap() > four);
++        assert!("1.33".parse::<ForkVersion>().is_err());
++        assert!("1.33.0.1.2".parse::<ForkVersion>().is_err());
++        assert!("1.33.x".parse::<ForkVersion>().is_err());
++        assert!("1.33.0.".parse::<ForkVersion>().is_err());
++    }
++
++    #[test]
++    fn test_parse_fork_release_selects_installer_and_signature() {
++        let body = br#"{
++            "tag_name": "v1.33.0.1",
++            "assets": [
++                {"name": "zed-windows.zip", "browser_download_url": "https://example.test/zed.zip"},
++                {"name": "ZedSetup-1.33.0.1.exe", "browser_download_url": "https://example.test/setup.exe"},
++                {"name": "ZedSetup-1.33.0.1.exe.minisig", "browser_download_url": "https://example.test/setup.exe.minisig"}
++            ]
++        }"#;
++        let release = parse_fork_release(body).unwrap();
++        assert_eq!(release.version, ForkVersion([1, 33, 0, 1]));
++        assert_eq!(release.version_string, "1.33.0.1");
++        assert_eq!(release.installer_url, "https://example.test/setup.exe");
++        assert_eq!(
++            release.signature_url,
++            "https://example.test/setup.exe.minisig"
++        );
++
++        let three_part = br#"{
++            "tag_name": "v1.33.0",
++            "assets": [
++                {"name": "ZedSetup-1.33.0.exe", "browser_download_url": "https://example.test/setup3.exe"},
++                {"name": "ZedSetup-1.33.0.exe.minisig", "browser_download_url": "https://example.test/setup3.exe.minisig"}
++            ]
++        }"#;
++        let release = parse_fork_release(three_part).unwrap();
++        assert_eq!(release.version, ForkVersion([1, 33, 0, 0]));
++        assert_eq!(release.version_string, "1.33.0");
++    }
++
++    #[test]
++    fn test_parse_fork_release_rejects_missing_signature_or_installer() {
++        let missing_signature = br#"{
++            "tag_name": "v1.33.0.1",
++            "assets": [
++                {"name": "ZedSetup-1.33.0.1.exe", "browser_download_url": "https://example.test/setup.exe"}
++            ]
++        }"#;
++        assert!(parse_fork_release(missing_signature).is_err());
++
++        let missing_installer = br#"{
++            "tag_name": "v1.33.0.1",
++            "assets": [
++                {"name": "ZedSetup-1.33.0.1.exe.minisig", "browser_download_url": "https://example.test/setup.exe.minisig"}
++            ]
++        }"#;
++        assert!(parse_fork_release(missing_installer).is_err());
++    }
++
++    #[test]
++    fn test_minisign_signature_verification() {
++        verify_minisign_signature(TEST_INSTALLER_BODY.as_bytes(), TEST_INSTALLER_SIGNATURE)
++            .unwrap();
++
++        assert!(verify_minisign_signature(b"tampered", TEST_INSTALLER_SIGNATURE).is_err());
++        assert!(
++            verify_minisign_signature(TEST_INSTALLER_BODY.as_bytes(), "not a signature").is_err()
++        );
++    }
+ }
+diff --git a/crates/release_channel/src/lib.rs b/crates/release_channel/src/lib.rs
+index 91c9fc901a..f3b280bf69 100644
+--- a/crates/release_channel/src/lib.rs
++++ b/crates/release_channel/src/lib.rs
+@@ -199,7 +199,8 @@ impl ReleaseChannel {
+ 
+     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
+     pub fn poll_for_updates(&self) -> bool {
+-        !matches!(self, ReleaseChannel::Dev)
++        // Fork builds poll the fork release feed on every channel, including Dev.
++        true
+     }
+ 
+     /// Returns the display name for this [`ReleaseChannel`].

@@ -4,12 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "発行？"
+        description: "GitHub Release を発行する"
         type: boolean
+        default: false
       branch:
         type: string
-        default: main
-        description: "分支名"
+        default: v1.33.0
+        description: "追従する本家 Zed のタグ / ブランチ"
+      fork_version:
+        type: string
+        default: 1.33.0.1
+        description: "フォーク版バージョン（例: 1.33.0.1。先頭の v は省略可）"
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,14 +22,8 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
-    strategy:
-      matrix:
-        backend: [vulkan]
-        include:
-          - backend: vulkan
-            artifact_name: zed-release
-            rustflags: ""
-
+    outputs:
+      fork_version: ${{ steps.version.outputs.version }}
     steps:
       - name: Enable long paths in Git
         run: |
@@ -36,7 +35,23 @@ jobs:
           New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
             -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
 
+      # 自分自身（フォークのパッチ・日本語訳）をカレントにチェックアウト
       - uses: actions/checkout@v4
+
+      - name: Normalize fork version
+        id: version
+        shell: bash
+        env:
+          INPUT_FORK_VERSION: ${{ inputs.fork_version }}
+        run: |
+          raw="$INPUT_FORK_VERSION"
+          version="${raw#v}"
+          version="${version#V}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "fork_version must be 3 or 4 numeric parts: $raw" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: 设置 Python 3.10
         uses: actions/setup-python@v3
@@ -50,49 +65,160 @@ jobs:
           ref: ${{ inputs.branch }}
           path: zed
 
-      - name: Apply rescan-worktrees patch
-        run: git -C zed apply ../patches/rescan-worktrees.patch
-
-      - name: Apply single-instance patch (enable instance reuse on Dev channel)
-        run: git -C zed apply ../patches/single-instance-dev.patch
+      - name: Apply fork patches
+        run: |
+          git -C zed apply ../patches/rescan-worktrees.patch
+          git -C zed apply ../patches/single-instance-dev.patch
+          git -C zed apply ../patches/auto-update-fork.patch
 
       - name: Use stable (black) app icon instead of dev icon
         shell: pwsh
         run: Copy-Item zed/crates/zed/resources/windows/app-icon.ico zed/crates/zed/resources/windows/app-icon-dev.ico -Force
 
-      - name: 替换
+      - name: 日本語化
         run: python3 replace.py ja/ja-JP.json
 
-      - name: Install rust nightly
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
-          override: true
-          target: wasm32-wasip1
+          toolchain: "1.100.0"
+          targets: wasm32-wasip1
 
       - name: Rust 缓存
         uses: Swatinem/rust-cache@v2.7.3
         with:
-          key: ${{ matrix.backend }}
           workspaces: "zed -> target"
+          key: windows-x86_64
 
-      - name: Install PSToml module
+      - name: Install Inno Setup
         shell: pwsh
-        run: Install-Module -Name PSToml -Scope CurrentUser -Force
-
-      - name: Setup rustflags
-        shell: pwsh
-        run: ./Parse-Rustflags.ps1 ${{ matrix.rustflags }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
 
       - name: 编译发行版
+        shell: pwsh
         working-directory: zed
-        run: cargo build --release --jobs 4
+        env:
+          ZED_FORK_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo --config .cargo/bundle-config.toml build --release --jobs 4 --package zed --package cli --package auto_update_helper --target x86_64-pc-windows-msvc
+          cargo --config .cargo/bundle-config.toml build --release --jobs 4 --features stable --no-default-features --package explorer_command_injector --target x86_64-pc-windows-msvc
 
-      - name: Archive build
+      - name: Stage Windows bundle files
+        shell: pwsh
+        working-directory: zed
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $innoDir = Join-Path (Get-Location) "inno\x86_64"
+          if (Test-Path $innoDir) { Remove-Item -Path $innoDir -Recurse -Force }
+          New-Item -Path $innoDir -ItemType Directory -Force | Out-Null
+          Copy-Item -Path "crates\zed\resources\windows\*" -Destination $innoDir -Recurse -Force
+          New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$innoDir\appx" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$innoDir\bin" -ItemType Directory -Force | Out-Null
+          New-Item -Path "$innoDir\tools" -ItemType Directory -Force | Out-Null
+
+          $cargoOut = Join-Path (Get-Location) "target\x86_64-pc-windows-msvc\release"
+          Copy-Item -Path "$cargoOut\zed.exe" -Destination "$innoDir\Zed.exe" -Force
+          Copy-Item -Path "$cargoOut\cli.exe" -Destination "$innoDir\cli.exe" -Force
+          Copy-Item -Path "$cargoOut\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
+          Copy-Item -Path "$cargoOut\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
+
+          # ConPTY (same archive as script/bundle-windows.ps1)
+          $conptyUrl = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+          $conptyZip = Join-Path (Get-Location) "Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+          Invoke-WebRequest -Uri $conptyUrl -OutFile $conptyZip
+          if (Test-Path ".\conpty") { Remove-Item -Path ".\conpty" -Recurse -Force }
+          Expand-Archive -Path $conptyZip -DestinationPath ".\conpty" -Force
+
+          # Explorer command injector appx (requires makeAppx from the Windows SDK)
+          Copy-Item -Path "crates\explorer_command_injector\AppxManifest.xml" -Destination "$innoDir\make_appx\AppxManifest.xml" -Force
+          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter makeAppx.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\makeAppx\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($makeAppx) {
+            & $makeAppx.FullName pack /d "$innoDir\make_appx" /p "$innoDir\zed_explorer_command_injector.appx" /nv
+            if ($LASTEXITCODE -ne 0) { throw "makeAppx failed" }
+          } else {
+            Write-Host "makeAppx.exe not found; skipping appx packaging"
+          }
+
+          # CollectFiles (same layout as script/bundle-windows.ps1)
+          Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
+          Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
+          Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
+          Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
+          New-Item -Type Directory -Path "$innoDir\x64" -Force | Out-Null
+          New-Item -Type Directory -Path "$innoDir\arm64" -Force | Out-Null
+          Move-Item -Path ".\conpty\build\native\runtimes\x64\OpenConsole.exe" -Destination "$innoDir\x64\OpenConsole.exe" -Force
+          Move-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
+          Move-Item -Path ".\conpty\runtimes\win-x64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        working-directory: zed
+        env:
+          FORK_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $innoDir = Join-Path (Get-Location) "inno\x86_64"
+          $workspace = (Get-Location).Path
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+
+          # Same defines as the stable channel branch of script/bundle-windows.ps1
+          $definitions = @{
+            "AppId"          = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+            "AppIconName"    = "app-icon"
+            "OutputDir"      = "$workspace\target"
+            "AppSetupName"   = "ZedSetup-$env:FORK_VERSION"
+            "AppName"        = "Zed"
+            "AppDisplayName" = "Zed"
+            "RegValueName"   = "Zed"
+            "AppMutex"       = "Zed-Stable-Instance-Mutex"
+            "AppExeName"     = "Zed"
+            "ResourcesDir"   = "$innoDir"
+            "ShellNameShort" = "Z&ed"
+            "AppUserId"      = "ZedIndustries.Zed"
+            "Version"        = "$env:FORK_VERSION"
+            "SourceDir"      = "$workspace"
+            "AppxFullName"   = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
+          }
+          $defs = @()
+          foreach ($key in $definitions.Keys) {
+            $defs += "/d$key=`"$($definitions[$key])`""
+          }
+          $innoArgs = @("$innoDir\zed.iss") + $defs
+          $process = Start-Process -FilePath $iscc -ArgumentList $innoArgs -NoNewWindow -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed with exit code $($process.ExitCode)" }
+          $installer = "$workspace\target\ZedSetup-$env:FORK_VERSION.exe"
+          if (-not (Test-Path $installer)) { throw "Installer not found: $installer" }
+          Write-Host "Built installer: $installer"
+
+      - name: Archive zed.exe
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: zed/target/release/zed.exe
+          name: zed-release
+          path: zed/target/x86_64-pc-windows-msvc/release/zed.exe
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Archive installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-installer
+          path: zed/target/ZedSetup-${{ steps.version.outputs.version }}.exe
+          retention-days: 3
+          if-no-files-found: error
 
   release:
     if: ${{ inputs.release }}
@@ -100,29 +226,66 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
-      - name: Download release artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Get the current date
-        id: date
-        run: echo "CURRENT_DATE=$(date +'%Y%m%d')" >> $GITHUB_ENV
-
-      - name: Create release directories and zip
+      - name: Prepare release files
+        env:
+          FORK_VERSION: ${{ needs.build-windows.outputs.fork_version }}
         run: |
           mkdir -p zed-release
           mv artifacts/zed-release/zed.exe zed-release/
+          cp "artifacts/zed-installer/ZedSetup-${FORK_VERSION}.exe" "./ZedSetup-${FORK_VERSION}.exe"
           zip -r zed-windows.zip zed-release/*
+          sha256sum "ZedSetup-${FORK_VERSION}.exe" > "ZedSetup-${FORK_VERSION}.exe.sha256"
+
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: Sign installer (when MINISIGN_SECRET_KEY is set)
+        env:
+          FORK_VERSION: ${{ needs.build-windows.outputs.fork_version }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not registered; publishing an unsigned release. Auto-update will refuse it."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/zed-update.key"
+          trap 'rm -f "$RUNNER_TEMP/zed-update.key"' EXIT
+          minisign -S -s "$RUNNER_TEMP/zed-update.key" \
+            -m "ZedSetup-${FORK_VERSION}.exe" \
+            -x "ZedSetup-${FORK_VERSION}.exe.minisig"
+          minisign -V -P "RWSC4CFTnjDrwY24wUvcH4IN8D1S5BuVfki5eTh2/iWC46VgXJs9xtWU" \
+            -m "ZedSetup-${FORK_VERSION}.exe"
+
+      - name: Collect release assets
+        id: assets
+        env:
+          FORK_VERSION: ${{ needs.build-windows.outputs.fork_version }}
+        run: |
+          files="ZedSetup-${FORK_VERSION}.exe
+          zed-windows.zip
+          ZedSetup-${FORK_VERSION}.exe.sha256"
+          if [ -f "ZedSetup-${FORK_VERSION}.exe.minisig" ]; then
+            files="$files
+          ZedSetup-${FORK_VERSION}.exe.minisig"
+          fi
+          {
+            echo "files<<EOF"
+            echo "$files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload release build artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ env.CURRENT_DATE }}
-          tag_name: ${{ env.CURRENT_DATE }}
+          name: v${{ needs.build-windows.outputs.fork_version }}
+          tag_name: v${{ needs.build-windows.outputs.fork_version }}
           draft: false
           make_latest: true
-          files: |
-            zed-windows.zip
+          files: ${{ steps.assets.outputs.files }}
